@@ -205,3 +205,14 @@ def test_partial_group_hint_only_when_grouped_rows_are_cut() -> None:
     assert hint and "20 of 210" in hint and "bucket" in hint
     assert _partial_group_hint(args, {"row_count": 4, "preview": [{}] * 4}) is None
     assert _partial_group_hint({"aggregations": args["aggregations"]}, {"row_count": 210, "preview": [{}] * 20}) is None
+
+
+def test_partial_day_hint_for_cross_midnight_day_buckets() -> None:
+    """서버 배포본 재측정 Q3 — 12-13 16:00 ~ 12-14 16:59 를 day 로 묶어 서로 다른 시간대를 비교했다."""
+    from datalens.application.agent import _partial_day_hint
+
+    day = {"group_by": [{"column": "EVENT_TIME", "bucket": "day", "alias": "d"}]}
+    cut = _partial_day_hint({**day, "partition_scope": {"kind": "time_range", "from": "2026-12-13T16:00:00", "to": "2026-12-14T16:59:59"}})
+    assert cut and "separately" in cut
+    assert _partial_day_hint({**day, "partition_scope": {"kind": "time_range", "from": "2026-12-13 00:00:00", "to": "2026-12-14 23:59:59"}}) is None
+    assert _partial_day_hint({**day, "partition_scope": {"kind": "time_range", "from": "2026-12-13 16:00:00", "to": "2026-12-13 16:59:59"}}) is None

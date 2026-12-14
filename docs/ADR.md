@@ -2362,6 +2362,9 @@ Q4 508,456 / 529,631 / 549,359 / 346,982 · Q5 142904 · 989222 · 188973 · Q7 
 Q3 ✗✗ 는 문항 오류다 — 12-12 가 보관 범위 밖이고 모델은 「보관 범위 밖」이라고 바르게 답했다(1회째는 ok 인 group_by 조회를 9번 되풀이해 도구 한도).
 Q4 ✗(1/2): select 에 bucket 항목 → schema 거부, 이어 group_by 에 "hour_bucket"·"hour_of_day" 를 열처럼 넣어 UNKNOWN_COLUMN 5회.
 수정 ⑬ select 의 bucket 항목은 group_by 버킷으로 옮기고, group_by 문자열이 표에 없는 이름이며 hour/day/minute/month 를 담으면 시간 파티션 키의 그 단위 버킷으로 바꾼다(이번 턴에 열 목록을 봤고 파티션 키가 하나일 때만). 원래 12-10 문항은 6/7 이 「보관 범위 밖」으로 답했다 — 지어낸 숫자 0.
+서버 배포본 재측정(4차 46dcfc0): 9/10 · 회피 0 — Q4 3/3(버킷 이름 UNKNOWN_COLUMN 0회). Q3 rep0 ✗ 는 오류 없이 틀린 답이다: 「12-13 과 12-14 의 16시대 비교」를 from 12-13 16:00 to 12-14 16:59 + day 버킷 한 번으로 조회해 서로 다른 시간대를 비교했다(「2.08배」).
+7문항 중 6문항의 첫 query 가 모양 오류로 한 바퀴 돌았다(select 의 "HOUR(T) as h", group_by {function:hour}, order_by alias·"DESC", source 누락, select SQL 집계가 aggregations 와 중복).
+수정 ⑭ day·month 버킷인데 창이 자정에서 시작·끝나지 않으면 `partial` 에 「첫날·끝날은 하루 일부 — 같은 시간대 비교는 날마다 따로 조회」 ⑮ 위 모양들을 query_args 에서 고친다.
 
 ### 열린 항목(이 ADR 범위 밖)
 

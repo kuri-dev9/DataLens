@@ -165,6 +165,23 @@ def _partial_group_hint(arguments: dict[str, Any], payload: dict[str, Any]) -> s
             "group_by {\"column\":T,\"bucket\":\"hour\"|\"day\",\"alias\":A} instead of the raw time column.")
 
 
+def _partial_day_hint(arguments: dict[str, Any]) -> str | None:
+    """day 버킷인데 시간 창이 자정에서 시작·끝나지 않으면 — 첫날·끝날은 하루의 일부만 담긴다.
+
+    서버 배포본 실측(2026-12-14) Q3: 「12-13 과 12-14 의 16시대 비교」를 from 12-13 16:00 to 12-14 16:59 + day 버킷으로
+    한 번에 조회해 12-13 16~24시 대 12-14 0~17시를 비교했다(오류 없이 틀린 답 「2.08배」)."""
+    days = [g for g in arguments.get("group_by") or () if isinstance(g, dict) and g.get("bucket") in ("day", "month")]
+    scope = arguments.get("partition_scope")
+    if not days or not isinstance(scope, dict) or scope.get("kind") != "time_range":
+        return None
+    start, end = str(scope.get("from") or ""), str(scope.get("to") or "")
+    if start[:10] == end[:10] or (start[11:19] in ("", "00:00:00") and end[11:19] in ("", "23:59:59")):
+        return None
+    return (f"PARTIAL DAYS: the window {start} ~ {end} does not start and end at midnight, so the first and last "
+            f"{days[0]['bucket']} buckets hold only part of a day and are not comparable. To compare the same hours on "
+            "different days, query each day's window separately (one query per day with the same hours).")
+
+
 def _aggregation_meaning(arguments: dict[str, Any]) -> list[str]:
     """query 인자의 집계마다 `별칭 = 계산식` 한 줄. 집계가 없으면 빈 목록."""
     lines: list[str] = []
@@ -1190,7 +1207,8 @@ class BoundedAgent:
                         # 근거 수집 뒤에 붙인다 — 고친 자리의 색인 숫자가 근거로 잡히면 안 된다.
                         # 모델에 알려 다음 호출부터 바른 모양을 쓰게 한다.
                         bounded["arguments_normalized"] = list(fixes)
-                    partial = _partial_group_hint(tool_arguments, bounded) if call.name == "query" else None
+                    partial = " ".join(filter(None, (_partial_group_hint(tool_arguments, bounded),
+                                                     _partial_day_hint(tool_arguments)))) if call.name == "query" else None
                     if partial:
                         # 근거 수집 뒤 — 행 수 숫자가 근거로 잡히면 안 된다
                         bounded["partial"] = partial

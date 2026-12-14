@@ -208,8 +208,23 @@ def _fix_sql_shapes(fixed: dict[str, Any], notes: list[str]) -> None:
                 aggregation: dict[str, Any] = {"function": function, "alias": alias or f"{function}_{column}".replace("*", "all")}
                 if column != "*":
                     aggregation["column"] = column
-                fixed.setdefault("aggregations", []).append(aggregation)
-                notes.append(f"select: {item!r} → aggregations {aggregation}")
+                existing = fixed.setdefault("aggregations", [])
+                if any(isinstance(a, dict) and (a.get("alias") == aggregation["alias"]
+                       or (a.get("function") == function and a.get("column") == aggregation.get("column"))) for a in existing):
+                    # aggregations 에 이미 같은 집계가 있다 — select 에 SQL 로 한 번 더 적은 것이라 뺀다(별칭 중복 거부 방지)
+                    notes.append(f"select: {item!r} 는 aggregations 에 이미 있어 빼냄")
+                else:
+                    existing.append(aggregation)
+                    notes.append(f"select: {item!r} → aggregations {aggregation}")
+            elif _select_time_bucket(item):
+                bucket = _select_time_bucket(item)
+                group_by = fixed.get("group_by") if isinstance(fixed.get("group_by"), list) else []
+                # 같은 열·단위를 SQL 식으로 group_by 에도 적었으면 그 항목을 이 버킷으로 바꾼다(중복 묶음 방지)
+                group_by = [g for g in group_by if not (isinstance(g, str) and (_sql_time_bucket(g) or {}).get("column") == bucket["column"]
+                                                        and (_sql_time_bucket(g) or {}).get("bucket") == bucket["bucket"])]
+                group_by.append(bucket)
+                fixed["group_by"] = group_by
+                notes.append(f"select: {item!r} → group_by 버킷 {bucket}")
             elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", item.strip()):
                 kept.append({"column": item.strip()})
                 notes.append(f"select: {item!r} → {{column}}")
@@ -264,6 +279,31 @@ def _fix_sql_shapes(fixed: dict[str, Any], notes: list[str]) -> None:
     if fixed.get("group_by") and aggregations and fixed.get("limit") and not fixed.get("order_by"):
         fixed["order_by"] = [{"column": aggregations[0]["alias"], "direction": "desc"}]
         notes.append(f"order_by: 빠짐(limit 만 있음) → {aggregations[0]['alias']} 내림차순")
+    # 2f) group_by {"column":T,"function":"hour"} → bucket · order_by 의 대문자 방향·alias 키 · 최상위 table → source
+    group_by = fixed.get("group_by")
+    if isinstance(group_by, list):
+        for index, item in enumerate(group_by):
+            if (isinstance(item, dict) and "bucket" not in item and isinstance(item.get("function"), str)
+                    and item["function"].lower() in ("minute", "hour", "day", "date", "month") and item.get("column")):
+                unit = "day" if item["function"].lower() == "date" else item["function"].lower()
+                group_by[index] = {"column": item["column"], "bucket": unit, "alias": item.get("alias") or unit.upper()}
+                notes.append(f"group_by/{index}: function {item['function']} → bucket {unit}")
+    order_by = fixed.get("order_by")
+    if isinstance(order_by, list):
+        for index, item in enumerate(order_by):
+            if isinstance(item, str):
+                order_by[index] = item = {"column": item}
+                notes.append(f"order_by/{index}: 문자열 → {{column}}")
+            if isinstance(item, dict):
+                if "column" not in item and isinstance(item.get("alias"), str):
+                    item["column"] = item.pop("alias")
+                    notes.append(f"order_by/{index}: alias → column")
+                if isinstance(item.get("direction"), str) and item["direction"] != item["direction"].lower():
+                    item["direction"] = item["direction"].lower()
+                    notes.append(f"order_by/{index}: direction 소문자로")
+    if "source" not in fixed and isinstance(fixed.get("table"), str):
+        fixed["source"] = {"table": fixed.pop("table")}
+        notes.append("source: 최상위 table → source.table")
     # 3) filters {"COL": {"operator": .., "value": ..}} → {"all": [{"column": "COL", ...}]}
     filters = fixed.get("filters")
     if isinstance(filters, dict) and filters and not ({"all", "any_groups"} & set(filters)) and "column" not in filters \
@@ -348,6 +388,16 @@ def _fix_bucket_alias(fixed: dict[str, Any], keys: list[str] | None, columns: se
 
 _DATE_FORMAT = re.compile(r"^\s*date_format\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*['\"]([^'\"]+)['\"]\s*\)\s*$", re.I)
 _TIME_FN = re.compile(r"^\s*(hour|date|minute|month)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*$", re.I)
+
+
+def _select_time_bucket(text: str) -> dict[str, str] | None:
+    """select 의 "HOUR(T) as h" · "DATE_FORMAT(T,'%H') AS h" → 별칭 h 의 시간 버킷."""
+    match = re.fullmatch(r"\s*(.+?)\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\s*", text, re.I)
+    expression, alias = (match.group(1), match.group(2)) if match else (text, None)
+    bucket = _sql_time_bucket(expression)
+    if bucket and alias:
+        bucket["alias"] = alias
+    return bucket
 
 
 def _sql_time_bucket(text: str) -> dict[str, str] | None:

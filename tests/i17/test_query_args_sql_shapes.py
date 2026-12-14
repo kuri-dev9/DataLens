@@ -131,3 +131,24 @@ def test_server_q4_bucket_item_in_select_moves_to_group_by() -> None:
                           "group_by": ["hour_bucket"], "source": {"table": "T"}})
     assert fixed["group_by"] == [{"column": "EVENT_TIME", "bucket": "hour", "alias": "hour_bucket"}]
     assert "select" not in fixed
+
+
+def test_server_r4_time_function_select_and_order_by_shapes() -> None:
+    """서버 배포본 재측정(2026-12-14) — 첫 query 가 매번 INVALID_TOOL_ARGUMENTS 로 한 바퀴 돌았다."""
+    fixed, _ = normalize({"aggregations": [{"alias": "s", "column": "FAIL_SUBS", "function": "sum"}],
+                          "select": ["HOUR(EVENT_TIME) as hour_of_day"], "group_by": ["HOUR(EVENT_TIME)"],
+                          "source": {"table": "T"}})
+    assert fixed["group_by"] == [{"column": "EVENT_TIME", "bucket": "hour", "alias": "hour_of_day"}]
+    assert "select" not in fixed
+    fn, _ = normalize({"aggregations": [{"alias": "s", "column": "X", "function": "sum"}],
+                       "group_by": [{"column": "EVENT_TIME", "function": "hour"}], "source": {"table": "T"}})
+    assert fn["group_by"] == [{"column": "EVENT_TIME", "bucket": "hour", "alias": "HOUR"}]
+    order, _ = normalize({"aggregations": [{"alias": "s", "column": "X", "function": "sum"}], "group_by": ["ENB_ID"],
+                          "order_by": [{"alias": "s", "direction": "DESC"}], "limit": 3, "table": "T"})
+    assert order["order_by"] == [{"column": "s", "direction": "desc"}] and order["source"] == {"table": "T"}
+
+
+def test_server_r4_sql_aggregate_in_select_duplicating_aggregations() -> None:
+    fixed, _ = normalize({"source": {"table": "T"}, "select": ["SUM(ATTEMPT) as ATTEMPT"],
+                          "aggregations": [{"function": "sum", "column": "ATTEMPT", "alias": "ATTEMPT"}]})
+    assert fixed["aggregations"] == [{"function": "sum", "column": "ATTEMPT", "alias": "ATTEMPT"}] and "select" not in fixed
