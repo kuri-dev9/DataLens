@@ -8,8 +8,9 @@ import asyncio
 import httpx
 import pytest
 
-from datalens.infrastructure.ollama import OllamaProvider, strip_thought_blocks
+from datalens.infrastructure.ollama import OllamaProvider, ThoughtStreamSanitizer, strip_thought_blocks
 from datalens.ports.llm import (
+    LLMEmptyResponse,
     LLMInvalidResponse,
     LLMTimeout,
     OutputPolicy,
@@ -81,6 +82,59 @@ async def test_normal_answer_and_tool_schema_conversion() -> None:
 )
 def test_thk_ac1_ac2_ac3_thought_block_sanitization(content: str, expected: str) -> None:
     assert strip_thought_blocks(content) == expected
+
+
+# ADR-040 — 여는 표지가 떨어진 생각 블록(trace 106·225: 최종 답이 `thought\n<channel|>` 18자)
+LOST_OPEN_CASES = [
+    ("thought\n<channel|>최종 답", "최종 답"),
+    ("  thought\n비공개 추론\n<channel|>\n최종 답", "최종 답"),
+    ("thought<channel|>최종 답", "최종 답"),
+    ("thought\n<channel|>", ""),
+    ("thoughtful 한 답입니다.", "thoughtful 한 답입니다."),
+    ("답 중간의 thought\n<channel|> 는 그대로", "답 중간의 thought\n<channel|> 는 그대로"),
+    ("thought\n닫는 표지 없는 답", "thought\n닫는 표지 없는 답"),
+    ("<|channel>thought\n추론<channel|>최종 답", "최종 답"),
+]
+
+
+@pytest.mark.parametrize(("content", "expected"), LOST_OPEN_CASES)
+def test_thk_ac4_ac7_lost_open_marker_strip(content: str, expected: str) -> None:
+    assert strip_thought_blocks(content) == expected
+
+
+def _stream(chunks: list[str]) -> str:
+    sanitizer = ThoughtStreamSanitizer()
+    return "".join(sanitizer.feed(chunk) for chunk in chunks) + sanitizer.finish()
+
+
+@pytest.mark.parametrize(("content", "expected"), LOST_OPEN_CASES)
+@pytest.mark.parametrize("size", [1, 2, 3, 5, 100])
+def test_thk_ac4_ac5_ac7_lost_open_marker_stream(content: str, expected: str, size: int) -> None:
+    chunks = [content[i:i + size] for i in range(0, len(content), size)]
+    assert _stream(chunks).strip() == expected
+
+
+def test_thk_ac5_split_markers_stream() -> None:
+    assert _stream(["tho", "ught\n", "<chan", "nel|>답"]) == "답"
+
+
+@pytest.mark.anyio
+async def test_thk_ac6_lost_open_marker_only_is_an_empty_response() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        lines = [
+            {"message": {"role": "assistant", "content": "thought\n"}, "done": False},
+            {"message": {"role": "assistant", "content": "<channel|>"}, "done": False},
+            {"message": {"role": "assistant", "content": ""}, "done": True, "done_reason": "stop", "eval_count": 137},
+        ]
+        return httpx.Response(200, text="\n".join(json.dumps(line) for line in lines))
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = OllamaProvider("http://ollama.test", "m", request_timeout_seconds=5, client=client)
+    try:
+        with pytest.raises(LLMEmptyResponse):
+            await provider.complete([ProviderMessage("user", "q")], (), time.monotonic() + 5, OutputPolicy())
+    finally:
+        await client.aclose()
 
 
 @pytest.mark.anyio

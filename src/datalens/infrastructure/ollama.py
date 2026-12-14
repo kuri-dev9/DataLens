@@ -403,24 +403,53 @@ class OllamaProvider:
 
 
 _THOUGHT_BLOCK = re.compile(r"<\|channel>thought\b.*?<channel\|>", re.DOTALL)
+# 여는 표지(특수 토큰)가 본문에서 떨어진 생각 블록 — 본문 맨 앞이 "thought\n…<channel|>" 이다(ADR-040).
+# trace 106·225: 최종 답이 `thought\n<channel|>` 18자로 나가 대화 이력에까지 실렸다
+_LOST_OPEN_BLOCK = re.compile(r"\A\s*thought(?:[ \t\r]*\n|(?=<channel\|>)).*?<channel\|>", re.DOTALL)
 
 
 def strip_thought_blocks(content: str) -> str:
-    if not _THOUGHT_BLOCK.search(content):
+    if not _THOUGHT_BLOCK.search(content) and not _LOST_OPEN_BLOCK.search(content):
         return content
-    return _THOUGHT_BLOCK.sub("", content).strip()
+    return _THOUGHT_BLOCK.sub("", _LOST_OPEN_BLOCK.sub("", content, count=1)).strip()
 
 
 class ThoughtStreamSanitizer:
     _OPEN = "<|channel>thought"
     _CLOSE = "<channel|>"
+    _LOST_OPEN = "thought"
 
     def __init__(self) -> None:
         self._buffer = ""
         self._inside = False
+        # 맨 앞이 여는 표지 없는 생각 블록인지 아직 모른다 — 판정이 날 때까지 앞부분을 붙잡는다(ADR-040)
+        self._start = True
+
+    def _lost_open(self) -> bool | None:
+        """맨 앞 판정. True: 잔재를 지웠다 · False: 잔재가 아니다 · None: 더 받아 봐야 안다."""
+        head = self._buffer.lstrip()
+        word = self._LOST_OPEN
+        if len(head) <= len(word):
+            return None if word.startswith(head) else False
+        if not head.startswith(word):
+            return False
+        rest = head[len(word):].lstrip(" \t\r")
+        if not rest:
+            return None
+        if not (rest.startswith("\n") or rest.startswith(self._CLOSE) or self._CLOSE.startswith(rest)):
+            return False
+        close = self._buffer.find(self._CLOSE)
+        if close < 0:
+            return None  # 닫는 표지가 올 때까지 붙잡는다 — 끝까지 안 오면 finish() 가 원문 그대로 낸다
+        self._buffer = self._buffer[close + len(self._CLOSE):].lstrip()
+        return True
 
     def feed(self, chunk: str) -> str:
         self._buffer += chunk
+        if self._start:
+            if self._lost_open() is None:
+                return ""
+            self._start = False
         visible: list[str] = []
         while True:
             marker = self._CLOSE if self._inside else self._OPEN
