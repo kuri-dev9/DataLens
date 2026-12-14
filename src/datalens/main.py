@@ -12,6 +12,7 @@ from datalens.application.runtime_config import RuntimeConfig
 from datalens.application.lab import LabService
 from datalens.application.trace import TurnLog
 from datalens.infrastructure.sqlite_turns import SqliteTurnStore
+from datalens.infrastructure.sqlite_conversations import SqliteConversationStore
 from datalens.infrastructure.ollama import OllamaProvider
 from datalens.infrastructure.embeddings import HttpEmbedder
 from datalens.infrastructure.sqlite_memory import SqliteMemoryStore
@@ -31,8 +32,16 @@ def create_app():
         default_timeout_seconds=settings.queryforge_timeout_seconds,
         call_timeout_seconds=settings.queryforge_call_timeout_seconds,
     )
+    conversations = None
+    if settings.conversation_store == "sqlite":
+        # 메모리 기능과 같은 파일·볼륨을 쓰되 스위치는 따로다(ADR-038)
+        conversations = SqliteConversationStore(
+            settings.memory_path,
+            retention_days=settings.conversation_retention_days,
+            max_conversations=settings.conversation_max,
+        )
     sessions = SessionService(
-        store, QueryForgeSessionCleanup(queryforge, settings.queryforge_timeout_seconds)
+        store, QueryForgeSessionCleanup(queryforge, settings.queryforge_timeout_seconds), conversations
     )
     provider = OllamaProvider(
         settings.ollama_url(),

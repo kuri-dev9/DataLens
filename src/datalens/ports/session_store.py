@@ -1,13 +1,30 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Protocol
+from typing import Any, Callable, Literal, Protocol
 
 from datalens.domain.session import Session
 
 
 class SessionStore(Protocol):
-    def create(self, now: datetime | None = None) -> Session: ...
+    def create(
+        self,
+        now: datetime | None = None,
+        *,
+        locale: Literal["ko", "ja"] | None = None,
+        client_ref: str | None = None,
+        taken: Callable[[str], bool] | None = None,
+    ) -> Session: ...
+    def restore(
+        self,
+        session_id: str,
+        *,
+        created_at: datetime,
+        locale: Literal["ko", "ja"],
+        client_ref: str | None,
+        turn_state: tuple[dict[str, Any], ...],
+        now: datetime | None = None,
+    ) -> Session | None: ...
     def get(self, session_id: str, now: datetime | None = None) -> Session | None: ...
     def touch(self, session_id: str, now: datetime | None = None) -> Session | None: ...
     def update(self, session: Session) -> Session: ...

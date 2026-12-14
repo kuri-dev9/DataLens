@@ -479,6 +479,16 @@ def _history_content(role: str, content: str, mode: str, locale: str) -> str:
     return head + content[-HISTORY_USER_TAIL_CHARS:]
 
 
+#: 되살린 세션의 컨텍스트 안내(ADR-038). 만료·재시작 뒤 대화 기록에서 실행 상태를 다시 만들면 이력은 있으나
+#: 데이터셋 계보는 비어 있다 — 반납된 QueryForge 세션의 dataset_id 를 다시 쓰면 DATASET_NOT_FOUND 로 헛돈다
+_RESUMED_NOTICE = {
+    "ko": "이 대화는 쉬었다가 다시 이어진 것이다. 앞 대화에서 나온 조회 결과(dataset_id 포함)는 더 이상 남아 있지 않다. "
+          "앞 대화의 수치나 표가 필요하면 다시 조회하라. datasets 목록에 있는 dataset_id 만 쓸 수 있다.",
+    "ja": "この会話は中断の後に再開されたものです。前の会話で得た照会結果(dataset_id を含む)はもう残っていません。"
+          "前の会話の数値や表が必要なら改めて照会してください。使えるのは datasets 一覧にある dataset_id だけです。",
+}
+
+
 _LAZY_HINT = {
     "ko": "[도구 정의] 도구 목록의 정의는 요약본이다(이름·한 줄 설명·최상위 인자). 인자 구조가 확실하지 않으면 "
           f"그 도구를 부르기 전에 {TOOL_SPEC_NAME}(name)으로 전체 정의를 받아라. 한 번 받은 정의는 이후 도구 목록에 그대로 실린다.",
@@ -1599,6 +1609,8 @@ class BoundedAgent:
             # dataset_id만 재사용할 수 있고, 없는 id를 지어내면 안 된다.
             "datasets": list(session.dataset_lineage),
         }
+        if getattr(session, "resumed", False):
+            state["resumed"] = _RESUMED_NOTICE.get(session.locale, _RESUMED_NOTICE["ko"])
         if profile.mode == "evidence":
             # 데이터셋 계보·활성 테이블은 조회 에이전트의 상태다. 도구가 없는 모드에는 시각만 의미가 있다.
             state = {key: state[key] for key in ("now", "today", "timezone")}
@@ -1655,4 +1667,6 @@ class BoundedAgent:
             turn_state=tuple(history),
             dataset_lineage=lineage,
             expanded_tools=session.expanded_tools if expanded_tools is None else expanded_tools,
+            # 되살림 안내는 되살린 그 턴에만 싣는다 — 그 뒤 턴에는 새로 만든 데이터셋이 있다(리뷰 2026-12-14)
+            resumed=False,
         )

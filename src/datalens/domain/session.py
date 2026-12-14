@@ -45,14 +45,23 @@ class Session:
     dataset_lineage: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     # 도구 정의 lazy 모드에서 이 세션이 이미 전체 정의를 받은 도구들. 한 번 펼친 도구는 계속 펼쳐 둔다.
     expanded_tools: tuple[str, ...] = field(default_factory=tuple)
+    # 클라이언트가 붙인 대화 열쇠(예: graphio 사건 ID). DataLens 는 해석하지 않는다 (ADR-038).
+    client_ref: str | None = None
+    # 만료·재시작 뒤 대화 기록에서 되살린 실행 상태인가. 참이면 세션 컨텍스트에 "되살리기 전 조회 결과는
+    # 남아 있지 않다"를 싣는다 — 데이터셋 계보는 되살리지 않기 때문이다 (ADR-038).
+    resumed: bool = False
 
     def public(self) -> dict[str, str]:
-        return {
+        payload = {
             "session_id": self.session_id,
             "created_at": self.created_at.astimezone(UTC).isoformat().replace("+00:00", "Z"),
             "expires_at": self.expires_at.astimezone(UTC).isoformat().replace("+00:00", "Z"),
             "locale": self.locale,
         }
+        if self.client_ref is not None:
+            # 준 경우에만 싣는다 — client_ref 없이 만든 세션의 응답은 예전 모양 그대로다
+            payload["client_ref"] = self.client_ref
+        return payload
 
     def with_queryforge_session(self, queryforge_session_id: str) -> "Session":
         if self.queryforge_session_id not in (None, queryforge_session_id):

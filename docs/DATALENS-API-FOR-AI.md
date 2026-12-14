@@ -34,6 +34,9 @@
 | GET | `/v1/health` | — | 즉시 (인증 불필요) |
 | GET | `/v1/ready` | — | 즉시 |
 | POST | `/v1/sessions` | — | 즉시 |
+| GET | `/v1/sessions?client_ref=…&limit=…` | — | 즉시 (대화 목록, ADR-038) |
+| GET | `/v1/sessions/{session_id}` | — | 즉시 (대화 메타, ADR-038) |
+| GET | `/v1/sessions/{session_id}/turns?after=…&limit=…` | — | 즉시 (턴 목록, ADR-038) |
 | DELETE | `/v1/sessions/{session_id}` | — | 즉시 |
 | POST | `/v1/sessions/{session_id}/messages` | **예** | **7~43초** |
 | GET | `/v1/sessions/{session_id}/catalog/tables` | 아니오 | 0.058초 |
@@ -55,10 +58,12 @@ POST /v1/sessions
 x-api-key: {key}
 content-type: application/json
 
-{"locale": "ko"}
+{"locale": "ko", "client_ref": "EVT-0a1b2c3d"}
 ```
 
 `locale`은 선택. 생략 시 서버 기본값(`ko`).
+`client_ref`는 선택(1~128자). 클라이언트가 붙이는 대화 열쇠다(예: graphio 사건 ID `IX…`·`EVT-…`).
+서버는 해석하지 않고 문자열 일치로만 찾는다(§2.4). 주면 응답에 그대로 `client_ref`가 실린다.
 
 **응답 201** (실측)
 
@@ -72,7 +77,8 @@ content-type: application/json
 ```
 
 - `session_id`는 `dls_` 접두사 + 22자
-- 유효기간 30분. `expires_at` 기준으로 갱신 타이밍을 판단한다
+- `expires_at`은 **실행 상태**(QueryForge 세션·Dataset)의 유휴 만료 시각이다(기본 30분). 대화 자체는
+  보존 기간(기본 30일) 동안 남고, 만료 뒤 같은 `session_id`로 질문하면 되살아난다(§2.3)
 - **상태 코드가 200이 아니라 201이다.** `status === 200` 검사를 하지 않는다
 
 **오류**: `locale`이 허용값 밖이면 400 `DL_INVALID_LOCALE`, 응답에 허용 목록 포함
@@ -84,13 +90,92 @@ DELETE /v1/sessions/{session_id}
 x-api-key: {key}
 ```
 
+실행 상태(QueryForge 세션)를 정리하고 **대화 기록까지 지운다**. 이후 그 `session_id`의 목록·메타·턴 조회와
+질문은 모두 `DL_SESSION_NOT_FOUND`다. 응답 204(본문 없음).
+
 ### 2.3 세션 관리 규칙
 
 - 앱 시작 시 세션을 하나 만들고 `session_id`를 보관한다
 - 카탈로그 조회도 세션이 필요하다. 채팅을 하지 않아도 세션은 먼저 만든다
-- `DL_SESSION_NOT_FOUND`(404)를 받으면 새 세션을 만들고 **원래 요청을 한 번 재시도**한다
+- **세션은 두 층이다**(ADR-038). 대화(질문·답 기록)는 서버 SQLite에 보존 기간(기본 30일) 동안 남고,
+  실행 상태(QueryForge 세션·Dataset)는 30분 유휴 또는 서버 재시작에 사라진다
+- 유휴 만료·재시작 뒤 같은 `session_id`로 질문하면 **404가 아니라 200**이다. 서버가 대화 기록으로 이력을
+  다시 채워 이어 가고 응답 `metadata.resumed`가 `true`다(§3.2). 이때 앞 턴의 `dataset_id`는 더 이상 없다 —
+  앞 표를 다시 그리려면 rows 대신 그 표가 필요하다고 다시 질문한다
+- `DL_SESSION_NOT_FOUND`(404)는 **한 번도 없었거나, DELETE 했거나, 보존 기간이 지난** 세션에만 온다.
+  받으면 새 세션을 만들고 **원래 요청을 한 번 재시도**한다
+- `session_id`를 잃었으면 `GET /v1/sessions?client_ref=…`로 그 사건의 대화를 찾는다(§2.4)
 - 세션당 동시 요청은 1건이다. 진행 중이면 `DL_SESSION_BUSY`
 - `locale` 변경은 불가능하다. 새 세션을 만든다
+
+### 2.4 대화 조회 (ADR-038)
+
+서버 설정 `DATALENS_CONVERSATION_STORE=memory`면 아래 세 경로는 503 `DL_CONVERSATION_DISABLED`다.
+
+**목록** — 최근 순(마지막 턴 시각, 턴이 없으면 만든 시각). `client_ref`를 주면 그 값과 정확히 같은 것만.
+`limit` 기본 20, 1~100.
+
+```http
+GET /v1/sessions?client_ref=EVT-0a1b2c3d&limit=20
+x-api-key: {key}
+```
+
+```json
+{
+  "sessions": [
+    {
+      "session_id": "dls_VSd3ZJGpdrbga3RZ1UZFRa2O",
+      "client_ref": "EVT-0a1b2c3d",
+      "locale": "ko",
+      "created_at": "2026-12-14T01:02:03.000000Z",
+      "last_turn_at": "2026-12-14T01:05:41.120000Z",
+      "turn_count": 3,
+      "first_question": "어제 서울 접속 성공률이 왜 떨어졌나요?",
+      "status": "idle"
+    }
+  ]
+}
+```
+
+- `status`: `active`(실행 상태가 메모리에 살아 있음) | `idle`(만료·재시작 — 다음 질문에서 되살아남)
+- `first_question`: 첫 질문의 표시용 문구 앞 120자. `last_turn_at`은 턴이 없으면 `null`
+
+**메타** — `GET /v1/sessions/{session_id}` → 위 목록의 항목 하나와 같은 모양.
+
+**턴 목록** — 화면 복원용. `after`(이 seq 다음부터, 기본 0)·`limit`(기본 50, 1~200).
+
+```http
+GET /v1/sessions/{session_id}/turns?after=0&limit=50
+x-api-key: {key}
+```
+
+```json
+{
+  "session_id": "dls_VSd3ZJGpdrbga3RZ1UZFRa2O",
+  "turns": [
+    {
+      "seq": 1,
+      "at": "2026-12-14T01:02:30.481000Z",
+      "request_id": "dlr_...",
+      "mode": "evidence",
+      "locale": "ko",
+      "question": "어제 서울 접속 성공률이 왜 떨어졌나요?",
+      "answer": "C-02 셀에서 …",
+      "warnings": ["QF_EMPTY_RANGE"],
+      "datasets": [{"dataset_id": "ds_000000001", "row_count": 24}],
+      "verdict_at": "2026-12-14T01:02:33.002000Z"
+    }
+  ],
+  "next_after": null
+}
+```
+
+- `question`은 보낸 원문이 아니라 **표시용 질문**이다. graphio 포장(지시·증거팩)에서 `[질문]`·`운영자 질문:`
+  부분만 뽑은 것이고, 표지가 없으면 보낸 문장 그대로다
+- `answer`는 사용자에게 간 최종 답이다. evidence 모드는 `POST …/verdict`로 판정이 오면 그 `final`로 바뀌고
+  `verdict_at`이 채워진다
+- `datasets`는 표시용 참조다. 실행 상태가 만료됐으면 그 `dataset_id`로 rows를 조회해도 404다
+- `next_after`가 `null`이 아니면 그 값을 `after`로 다시 불러 다음 쪽을 받는다
 
 ---
 
@@ -237,6 +322,7 @@ content-type: application/json
 | `warnings[]` | 배열. 있으면 사용자에게 알린다. `code` 필드로 분기 |
 | `metadata.tool_calls` | 0이면 DB 조회 없이 대화만 한 것 |
 | `metadata.context.status` | `ok`가 아니면 프롬프트가 잘렸을 수 있다. 답변이 부실할 때 **여기부터 본다** (§3.1) |
+| `metadata.resumed` | 이 턴에서 만료·재시작된 대화를 되살렸으면 `true`(SSE는 `done`의 `metadata`). 그 외 턴에는 **키가 없다**. `true`면 앞 턴의 `dataset_id`는 쓸 수 없다 (§2.3) |
 
 ### 3.3 SSE 모드
 
@@ -439,7 +525,7 @@ data: {"returned":323,"total":323}
 - Dataset TTL 30분, 세션당 최대 20개
 - 초과 시 오래된 것부터 제거된다
 - 만료된 `dataset_id` 접근은 404 `DL_DATASET_NOT_FOUND`
-- 세션이 만료되면 그 세션의 Dataset도 모두 접근 불가
+- 세션 실행 상태가 만료되면(대화는 남아도) 그 세션의 Dataset도 모두 접근 불가. 되살린 세션에서도 앞 Dataset은 없다
 
 ---
 
@@ -470,7 +556,7 @@ data: {"returned":323,"total":323}
 | 400 | `DL_INVALID_LOCALE` | locale 값 오류 | `ko`/`ja`만 허용 |
 | 400 | `DL_INVALID_PAGINATION` | offset/limit 오류 | 파라미터 수정 |
 | 401 | `DL_UNAUTHORIZED` | API Key 누락/불일치 | 설정 확인 |
-| 404 | `DL_SESSION_NOT_FOUND` | 세션 없음/만료 | **새 세션 생성 후 1회 재시도** |
+| 404 | `DL_SESSION_NOT_FOUND` | 세션 없음/삭제됨/보존 기간 지남 (유휴 만료·재시작은 되살아나 404 아님) | **새 세션 생성 후 1회 재시도** |
 | 404 | `DL_DATASET_NOT_FOUND` | Dataset 없음/만료/타 세션 | "만료됨" 안내 |
 | 404 | `DL_CATALOG_NOT_FOUND` | 테이블 없음/미허용 | 테이블명 확인 안내 |
 | 409 | `DL_SESSION_BUSY` | 해당 세션 처리 중 | 입력 잠금, 완료 대기 |
@@ -484,6 +570,7 @@ data: {"returned":323,"total":323}
 | — | `DL_QUERY_REJECTED` | QueryForge가 요청을 거부함 | `details.upstream_code`에 따라 안내. `retryable` 반영 |
 | — | `DL_UPSTREAM_INVALID_RESPONSE` | 업스트림 응답 형식 오류 | 재시도 |
 | — | `DL_SESSION_CLEANUP_FAILED` | 세션 정리 실패 | 무시 가능 |
+| 503 | `DL_CONVERSATION_DISABLED` | 대화 저장이 꺼진 서버(`DATALENS_CONVERSATION_STORE=memory`)에서 대화 조회(§2.4) | 화면 복원 없이 진행 |
 
 ### 6.3 필수 처리 로직
 
@@ -611,7 +698,9 @@ async function streamMessage(sessionId, message, handlers) {
 
 ```
 앱 시작
- └ POST /v1/sessions {locale}          → session_id 보관
+ └ POST /v1/sessions {locale, client_ref} → session_id 보관
+   (이미 그 사건의 대화가 있으면: GET /v1/sessions?client_ref=… → session_id 재사용
+    → GET /v1/sessions/{id}/turns 로 지난 문답을 다시 그린다)
  └ GET  .../catalog/tables?limit=1000  → 사이드바 테이블 목록 (0.06초)
 
 사용자 질문
@@ -648,7 +737,7 @@ async function streamMessage(sessionId, message, handlers) {
 |---|---|---|
 | preview 5행 | 고정 | LLM 컨텍스트 예산(8K 토큰) 보호 |
 | rows 최대 1000 | 고정 | 단일 응답 크기 제한 |
-| 세션 TTL 30분 | 설정값 | in-memory 저장, 서버 재시작 시 소멸 |
+| 세션 TTL 30분 | 설정값 | 실행 상태(QueryForge 세션·Dataset)만. 대화는 SQLite에 보존(기본 30일·최대 2,000개, ADR-038) |
 | 채팅 7~43초 | 실측 | 로컬 GPU(A2 15GB) 추론 속도 35 tok/s |
 | SSE TTFT 19초 | 실측 | 프롬프트 처리(약 1,400토큰 @ 500 tok/s) + 추론 시작 |
 

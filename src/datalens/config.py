@@ -85,6 +85,12 @@ class Settings(BaseSettings):
     memory_merge_threshold: float = Field(0.93, ge=0, le=1)
     memory_max_recipes: int = Field(500, gt=0)
     memory_timeout_seconds: float = Field(5.0, gt=0)
+    # 대화 영속화(ADR-038) — sqlite 면 대화(턴)를 memory_path 파일에 남겨 유휴 만료·재시작 뒤에도 같은
+    # session_id 로 이어진다. memory 면 예전처럼 실행 상태와 함께 사라진다. 메모리 기능(memory_enabled)과 독립이다
+    conversation_store: Literal["sqlite", "memory"] = "sqlite"
+    # 보존 기간(마지막 턴 기준)·개수 상한 — 먼저 닿는 쪽으로 오래된 대화부터 지운다
+    conversation_retention_days: int = Field(30, gt=0, le=3650)
+    conversation_max: int = Field(2000, gt=0, le=1_000_000)
     cors_origins: str = "*"
     api_key: SecretStr
 

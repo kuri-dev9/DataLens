@@ -134,6 +134,15 @@ class GlossaryRequest(BaseModel):
 class CreateSessionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     locale: str | None = None
+    # 클라이언트의 대화 열쇠(예: graphio 사건 ID). 해석하지 않고 문자열 일치로만 찾는다 (ADR-038)
+    client_ref: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+#: 대화 목록·턴 조회의 기본·최대 건수 (ADR-038)
+CONVERSATION_LIST_DEFAULT = 20
+CONVERSATION_LIST_MAX = 100
+CONVERSATION_TURNS_DEFAULT = 50
+CONVERSATION_TURNS_MAX = 200
 
 
 def error_response(
@@ -194,6 +203,13 @@ def invalid_request(request: Request, message: str, exc: ValidationError | None)
             ]
         },
     )
+
+
+def mark_resumed(result: Any, resumed: bool) -> Any:
+    """되살린 턴의 응답에 ``metadata.resumed=true`` 를 싣는다(ADR-038). 되살리지 않은 턴은 예전 모양 그대로다."""
+    if not resumed or not isinstance(result, dict):
+        return result
+    return {**result, "metadata": {**(result.get("metadata") or {}), "resumed": True}}
 
 
 def sse_event(event: str, data: dict[str, Any]) -> bytes:
@@ -474,7 +490,9 @@ def build_app(
                 400,
                 details={"allowed_locales": ["ko", "ja"]},
             )
-        session = sessions.create(locale=parsed.locale)
+        # client_ref 없는 요청은 예전 호출 모양 그대로 간다
+        create_kwargs = {"client_ref": parsed.client_ref} if parsed.client_ref is not None else {}
+        session = sessions.create(locale=parsed.locale, **create_kwargs)
         response = JSONResponse(session.public(), status_code=201)
         response.headers["Location"] = f"/v1/sessions/{session.session_id}"
         return response
@@ -491,6 +509,8 @@ def build_app(
             return invalid_request(request, "Invalid message request", exc)
         except ValueError:
             return invalid_request(request, "Invalid message request", None)
+        # 실행 상태가 만료·재시작으로 없고 대화 기록이 있으면 되살린다(ADR-038) — 이 턴의 metadata.resumed
+        resumed = sessions.resume_if_needed(session_id)
         try:
             session = sessions.begin_turn(session_id)
         except SessionNotFound:
@@ -523,7 +543,7 @@ def build_app(
                             **mode_kwargs,
                         )
                         sessions.touch(session_id)
-                        await emit("done", result)
+                        await emit("done", mark_resumed(result, resumed))
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
@@ -554,7 +574,7 @@ def build_app(
             deadline = time.monotonic() + settings.request_deadline_seconds
             result = await handler.handle(session, parsed.message, request.state.request_id, deadline, **mode_kwargs)
             sessions.touch(session_id)
-            return JSONResponse(result)
+            return JSONResponse(mark_resumed(result, resumed))
         except (
             AgentNotReady,
             AgentLimitError,
@@ -586,6 +606,76 @@ def build_app(
         await sessions.reap_expired()
         await sessions.delete(request.path_params["session_id"])
         return Response(status_code=204)
+
+    # ── 대화 조회(ADR-038) ── 대화 저장(DATALENS_CONVERSATION_STORE=sqlite)이 켜져 있을 때만 ──────────
+    def conversation_unavailable(request: Request) -> JSONResponse:
+        return error_response(request, "DL_CONVERSATION_DISABLED", "Conversation store is not enabled", 503)
+
+    def bounded_int(request: Request, name: str, default: int, low: int, high: int) -> int | JSONResponse:
+        raw = request.query_params.get(name)
+        if raw is None or raw == "":
+            return default
+        try:
+            value = int(raw)
+        except ValueError:
+            value = low - 1
+        if not low <= value <= high:
+            return error_response(request, "DL_INVALID_REQUEST", f"{name} must be an integer {low}..{high}", 400,
+                                  details={"fields": [{"field": name, "error": f"{low}..{high}", "type": "range"}]})
+        return value
+
+    def conversation_view(conversation: dict[str, Any]) -> dict[str, Any]:
+        return {**conversation, "status": "active" if sessions.is_live(conversation["session_id"]) else "idle"}
+
+    async def list_sessions(request: Request) -> JSONResponse:
+        store = sessions.conversations
+        if store is None:
+            return conversation_unavailable(request)
+        await sessions.reap_expired()
+        limit = bounded_int(request, "limit", CONVERSATION_LIST_DEFAULT, 1, CONVERSATION_LIST_MAX)
+        if isinstance(limit, JSONResponse):
+            return limit
+        client_ref = request.query_params.get("client_ref")
+        if client_ref is not None and not 1 <= len(client_ref) <= 128:
+            return error_response(request, "DL_INVALID_REQUEST", "client_ref must be 1..128 characters", 400)
+        rows = store.list(client_ref, limit)
+        return JSONResponse({"sessions": [conversation_view(row) for row in rows]})
+
+    def known_conversation(request: Request) -> dict[str, Any] | JSONResponse:
+        store = sessions.conversations
+        if store is None:
+            return conversation_unavailable(request)
+        session_id = request.path_params["session_id"]
+        conversation = store.get(session_id) if SESSION_PATTERN.fullmatch(session_id) else None
+        if conversation is None:
+            return error_response(request, "DL_SESSION_NOT_FOUND", "Session not found", 404)
+        return conversation
+
+    async def session_meta(request: Request) -> JSONResponse:
+        await sessions.reap_expired()
+        conversation = known_conversation(request)
+        if isinstance(conversation, JSONResponse):
+            return conversation
+        return JSONResponse(conversation_view(conversation))
+
+    async def session_turns(request: Request) -> JSONResponse:
+        conversation = known_conversation(request)
+        if isinstance(conversation, JSONResponse):
+            return conversation
+        after = bounded_int(request, "after", 0, 0, 2**31 - 1)
+        if isinstance(after, JSONResponse):
+            return after
+        limit = bounded_int(request, "limit", CONVERSATION_TURNS_DEFAULT, 1, CONVERSATION_TURNS_MAX)
+        if isinstance(limit, JSONResponse):
+            return limit
+        turns = sessions.conversations.turns(conversation["session_id"], after, limit)
+        more = len(turns) == limit and turns[-1]["seq"] < conversation["turn_count"]
+        return JSONResponse({
+            "session_id": conversation["session_id"],
+            "turns": turns,
+            # 다음 쪽 — 이 값을 after 로 다시 부른다. 더 없으면 null
+            "next_after": turns[-1]["seq"] if more else None,
+        })
 
     def memory_unavailable(request: Request) -> JSONResponse:
         return error_response(request, "DL_MEMORY_DISABLED", "Memory is not enabled", 503)
@@ -963,10 +1053,23 @@ def build_app(
         if not isinstance(body, dict) or not isinstance(body.get("dropped", []), list):
             return invalid_request(request, "Invalid verdict request", None)
         at = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-        attached = turn_log.attach_verdict(request.path_params["session_id"], body, at)
-        if attached is None:
+        session_id = request.path_params["session_id"]
+        attached = turn_log.attach_verdict(session_id, body, at)
+        # 대화 기록의 그 evidence 턴 답도 판정 final 로 둔다 — 화면 복원은 운영자가 실제로 본 답이어야 한다(ADR-038)
+        final = body.get("final")
+        conversation_turn = None
+        if isinstance(final, str):
+            try:
+                conversation_turn = sessions.attach_verdict(session_id, final)
+            except Exception:  # noqa: BLE001 — 대화 기록 실패가 판정 수신을 막지 않는다
+                LOG.warning("conversation_store_failed", extra={"session_id": session_id,
+                                                                "operation": "conversation_verdict", "status": "failed"})
+        if attached is None and conversation_turn is None:
             return error_response(request, "DL_SESSION_NOT_FOUND", "No evidence turn for this session", 404)
-        return JSONResponse({"attached": attached, "at": at})
+        payload = {"attached": attached, "at": at}
+        if sessions.conversations is not None:
+            payload["conversation_turn"] = conversation_turn
+        return JSONResponse(payload)
 
     async def settings_history(request: Request) -> JSONResponse:
         if turn_log is None:
@@ -1182,8 +1285,11 @@ def build_app(
         Route("/v1/settings/lab/runs/{run_id:int}", lab_run, methods=["GET"]),
         Route("/v1/ready", ready, methods=["GET"]),
         Route("/v1/sessions", create_session, methods=["POST"]),
+        Route("/v1/sessions", list_sessions, methods=["GET"]),
         Route("/v1/sessions/{session_id:str}/messages", message, methods=["POST"]),
         Route("/v1/sessions/{session_id:str}", delete_session, methods=["DELETE"]),
+        Route("/v1/sessions/{session_id:str}", session_meta, methods=["GET"]),
+        Route("/v1/sessions/{session_id:str}/turns", session_turns, methods=["GET"]),
         Route("/v1/sessions/{session_id:str}/verdict", session_verdict, methods=["POST"]),
         Route("/v1/sessions/{session_id:str}/datasets/{dataset_id:str}/rows", dataset_rows, methods=["GET"]),
         Route("/v1/sessions/{session_id:str}/datasets/{dataset_id:str}/meta", dataset_meta, methods=["GET"]),

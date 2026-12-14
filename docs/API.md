@@ -11,6 +11,97 @@
 `GET`, `POST`, `DELETE`, `OPTIONS`이고 허용 요청 헤더는 `x-api-key`, `content-type`,
 `accept`다. 일반 JSON 및 SSE 응답 모두 `Access-Control-Allow-Origin`을 포함한다.
 
+## 세션과 대화 (ADR-038)
+
+세션은 두 층이다. **대화**(질문·답 기록)는 SQLite 에 보존 기간(기본 30일, 최대 2,000개) 동안 남고,
+**실행 상태**(QueryForge Application Session·데이터셋 계보)는 메모리에 있다가 유휴 TTL(기본 30분)이나
+재시작에 거둬진다. 거둬진 뒤 같은 `session_id`로 `POST …/messages`가 오면 404가 아니라 대화 기록으로
+이력을 다시 채워 답하고 응답 `metadata.resumed=true`를 싣는다(SSE는 `done` 이벤트의 `metadata`). 되살린
+세션은 데이터셋 계보가 비어 있어 앞 턴의 `dataset_id`는 쓸 수 없다. `DL_SESSION_NOT_FOUND`는 한 번도
+없었거나, DELETE 했거나, 보존 기간이 지난 세션에만 온다. `DATALENS_CONVERSATION_STORE=memory`면 예전
+동작(만료·재시작에 대화까지 소멸)이고 아래 조회 경로는 503 `DL_CONVERSATION_DISABLED`다.
+
+| 메서드·경로 | 내용 |
+|---|---|
+| `POST /v1/sessions` | 본문 선택 `locale`, `client_ref`(1~128자 — 예: graphio 사건 ID). `client_ref`를 주면 응답에 그대로 실린다 |
+| `GET /v1/sessions?client_ref=…&limit=…` | 대화 목록(최근 순). `client_ref`는 정확히 일치. `limit` 기본 20, 1~100 |
+| `GET /v1/sessions/{session_id}` | 대화 메타 |
+| `GET /v1/sessions/{session_id}/turns?after=…&limit=…` | 턴 목록(seq 오름차순). `after` 기본 0, `limit` 기본 50, 1~200 |
+| `DELETE /v1/sessions/{session_id}` | 실행 상태 정리 + 대화 행 삭제. 204 |
+
+```http
+POST /v1/sessions
+{"locale": "ko", "client_ref": "EVT-0a1b2c3d"}
+```
+
+```json
+{
+  "session_id": "dls_VSd3ZJGpdrbga3RZ1UZFRa2O",
+  "created_at": "2026-12-14T01:02:03.000000Z",
+  "expires_at": "2026-12-14T01:32:03.000000Z",
+  "locale": "ko",
+  "client_ref": "EVT-0a1b2c3d"
+}
+```
+
+`client_ref` 없이 만들면 응답에 `client_ref` 키가 없다(예전 모양).
+
+```http
+GET /v1/sessions?client_ref=EVT-0a1b2c3d
+```
+
+```json
+{
+  "sessions": [
+    {
+      "session_id": "dls_VSd3ZJGpdrbga3RZ1UZFRa2O",
+      "client_ref": "EVT-0a1b2c3d",
+      "locale": "ko",
+      "created_at": "2026-12-14T01:02:03.000000Z",
+      "last_turn_at": "2026-12-14T01:05:41.120000Z",
+      "turn_count": 3,
+      "first_question": "어제 서울 접속 성공률이 왜 떨어졌나요?",
+      "status": "idle"
+    }
+  ]
+}
+```
+
+`GET /v1/sessions/{session_id}`는 위 항목 하나를 그대로 돌려준다. `status`는 `active`(실행 상태가
+메모리에 있음) | `idle`(만료·재시작 — 다음 질문에서 되살아남). `first_question`은 첫 표시용 질문 앞 120자.
+
+```http
+GET /v1/sessions/dls_VSd3ZJGpdrbga3RZ1UZFRa2O/turns?after=0&limit=50
+```
+
+```json
+{
+  "session_id": "dls_VSd3ZJGpdrbga3RZ1UZFRa2O",
+  "turns": [
+    {
+      "seq": 1,
+      "at": "2026-12-14T01:02:30.481000Z",
+      "request_id": "dlr_...",
+      "mode": "agent",
+      "locale": "ko",
+      "question": "어제 서울 접속 성공률이 왜 떨어졌나요?",
+      "answer": "어제 서울 접속 성공률은 …",
+      "warnings": ["QF_EMPTY_RANGE"],
+      "datasets": [{"dataset_id": "ds_000000001", "row_count": 24}],
+      "verdict_at": null
+    }
+  ],
+  "next_after": null
+}
+```
+
+- `question`은 표시용 질문이다 — graphio 포장 메시지(지시·증거팩)에서 `[질문]`/`운영자 질문:` 부분만 뽑는다.
+  모델에 보낸 원문은 이 API로 내보내지 않는다(이력 재구성용으로만 저장).
+- `answer`는 사용자에게 간 최종 답. evidence 모드는 `POST /v1/sessions/{id}/verdict`의 `final`이 오면 그것으로
+  바뀌고 `verdict_at`이 채워진다(verdict 응답에 갱신한 턴 `conversation_turn`이 실린다).
+- `datasets`는 표시용 참조(id·row_count)다. 재사용용이 아니다.
+- `next_after`가 `null`이 아니면 그 값을 `after`로 다시 불러 다음 쪽을 받는다.
+
 ## Dataset 행 조회
 
 ```http
@@ -98,7 +189,10 @@ x-api-key: <DataLens API key>
 | HTTP | DataLens 코드 | 의미 |
 |---|---|---|
 | 400 | `DL_INVALID_PAGINATION` | offset 또는 limit이 유효하지 않음 |
+| 400 | `DL_INVALID_REQUEST` | 요청 형식 오류(대화 목록·턴의 `limit`/`after` 범위 밖, `client_ref` 길이 등) |
 | 401 | `DL_UNAUTHORIZED` | DataLens API Key 누락 또는 불일치 |
+| 404 | `DL_SESSION_NOT_FOUND` | 세션이 없음 — 한 번도 없었거나, 삭제됐거나, 보존 기간이 지남 |
+| 503 | `DL_CONVERSATION_DISABLED` | 대화 저장이 꺼져 있음(`DATALENS_CONVERSATION_STORE=memory`) |
 | 404 | `DL_DATASET_NOT_FOUND` | 세션/Dataset이 없거나 소유권이 다름 |
 | 404 | `DL_CATALOG_NOT_FOUND` | 테이블이 없거나 접근이 허용되지 않음 |
 | 504 | `DL_UPSTREAM_TIMEOUT` | QueryForge 요청 시간 초과 |
@@ -116,6 +210,7 @@ x-api-key: <DataLens API key>
 발생할 수 있다. 오류는 기존 `DL_*` 본문을 담은 `error` 이벤트 후 종료된다. thinking 블록은
 제거되어 `token` 이벤트에 포함되지 않는다. `done` 이벤트의 data에는 `metadata`와 함께
 턴 중 수집된 상류 경고 `warnings` 배열이 포함된다(JSON 응답의 `warnings`와 동일 구조).
+만료·재시작된 대화를 이 턴에서 되살렸으면 `metadata.resumed`가 `true`다(JSON 응답도 같다. 그 외 턴에는 키가 없다).
 
 LLM 생성이 오래 걸리면(기본 15초 간격) `progress` 이벤트로 작업이 살아 있음을 알린다.
 `: ping` 주석은 연결 생존 표시일 뿐이므로, 작업 진행 여부는 `progress`로 판단해야 한다.

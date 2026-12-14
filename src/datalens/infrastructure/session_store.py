@@ -4,7 +4,7 @@ import secrets
 import threading
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import Literal
+from typing import Any, Callable, Literal
 
 from datalens.domain.session import Session
 
@@ -24,16 +24,57 @@ class InMemorySessionStore:
         return now or datetime.now(UTC)
 
     def create(
-        self, now: datetime | None = None, *, locale: Literal["ko", "ja"] | None = None
+        self,
+        now: datetime | None = None,
+        *,
+        locale: Literal["ko", "ja"] | None = None,
+        client_ref: str | None = None,
+        taken: Callable[[str], bool] | None = None,
     ) -> Session:
         current = self._now(now)
         with self._lock:
             while True:
                 session_id = f"dls_{secrets.token_urlsafe(18)}"
-                if session_id not in self._sessions:
+                # 대화 기록에 남은 id 도 피한다(재시작 뒤 같은 id 가 다시 나오면 남의 대화를 잇는다)
+                if session_id not in self._sessions and not (taken and taken(session_id)):
                     break
             session = Session(
-                session_id, current, current, current + self._ttl, locale=locale or self._default_locale
+                session_id,
+                current,
+                current,
+                current + self._ttl,
+                locale=locale or self._default_locale,
+                client_ref=client_ref,
+            )
+            self._sessions[session_id] = session
+            return session
+
+    def restore(
+        self,
+        session_id: str,
+        *,
+        created_at: datetime,
+        locale: Literal["ko", "ja"],
+        client_ref: str | None,
+        turn_state: tuple[dict[str, Any], ...],
+        now: datetime | None = None,
+    ) -> Session | None:
+        """대화 기록에서 실행 상태를 새로 만든다(ADR-038). 계보·active_*·QueryForge 세션은 비운다.
+
+        같은 id 의 실행 상태가 아직 남아 있으면(만료됐지만 거두기 전 — 진행 중 턴 등) 덮지 않고 None."""
+        current = self._now(now)
+        with self._lock:
+            if session_id in self._sessions:
+                return None
+            session = Session(
+                session_id,
+                created_at,
+                current,
+                current + self._ttl,
+                locale=locale,
+                turn_state=turn_state,
+                client_ref=client_ref,
+                resumed=True,
             )
             self._sessions[session_id] = session
             return session

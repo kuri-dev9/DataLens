@@ -7,6 +7,7 @@ from typing import Any, Awaitable, Callable, Protocol
 
 from datalens.application import answer_style
 from datalens.application.agent import QUERYFORGE_SESSION_EVENT, AgentResult
+from datalens.application.lab import question_of
 from datalens.application.memory import MemoryService, plan_from_events, render_hints
 from datalens.application.runtime_config import Mode, RuntimeConfig
 from datalens.application.trace import TurnLog, blocks
@@ -97,6 +98,7 @@ class ChatApplicationService:
             reset_request_id(context)
         await self._remember(session, message, recall, result, mode)
         committed = self._sessions.commit(_keep_locale(result.updated_session, base_locale))
+        self._converse(committed, request_id, mode, session.locale, received, message, result)
         self._record(mode, result, started, committed.session_id, message, received, style, session.locale)
         logging.getLogger("datalens.agent").info(
             "agent_turn_completed",
@@ -186,6 +188,7 @@ class ChatApplicationService:
             reset_request_id(context)
         await self._remember(session, message, recall, result, mode)
         committed = self._sessions.commit(_keep_locale(result.updated_session, base_locale))
+        self._converse(committed, request_id, mode, session.locale, message, message, result)
         self._record(mode, result, started, committed.session_id, message, locale=session.locale)
         duration_ms = int((time.monotonic() - started) * 1000)
         logging.getLogger("datalens.agent").info(
@@ -219,6 +222,28 @@ class ChatApplicationService:
                 "profile": result.profile,
             },
         }
+
+    def _converse(
+        self, session: Session, request_id: str, mode: Mode, locale: str, received: str, sent: str, result: AgentResult
+    ) -> None:
+        """끝난 턴을 대화 기록에 남긴다(ADR-038). 화면에는 graphio 포장이 아니라 표시용 질문을 보인다.
+
+        ``sent``(모델에 보낸 원문)와 ``result.answer`` 는 실행 상태 turn_state 에 들어간 값과 같다 — 되살릴 때 이력이 된다."""
+        record = getattr(self._sessions, "record_turn", None)
+        if record is None:
+            return
+        record(
+            session,
+            request_id=request_id,
+            mode=mode,
+            locale=locale,
+            question=question_of(received),
+            answer=result.answer,
+            warnings=[str(w.get("code")) if isinstance(w, dict) else str(w) for w in result.warnings or ()],
+            datasets=[{"dataset_id": d.dataset_id, "row_count": d.row_count} for d in result.datasets],
+            user_content=sent,
+            model_answer=result.answer,
+        )
 
     @staticmethod
     def _mode_kwargs(mode: Mode) -> dict[str, Any]:
