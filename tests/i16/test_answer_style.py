@@ -20,14 +20,15 @@ ON: dict = {}                                   # 사용 스위치는 없다 —
 
 def test_check_fills_defaults():
     assert st.check({}) == {**st.DEFAULTS}
-    assert st.check({"enabled": True})["min_sentences"] == 6
+    assert st.check({"enabled": True})["min_sentences"] == 2      # 2026-12-14 기본값 2~10문장
+    assert st.check({})["guide"] is True
 
 
 @pytest.mark.parametrize("bad", [
     {"nope": 1},
     {"markdown": 1},
     {"min_sentences": 0}, {"min_sentences": 10, "max_sentences": 5}, {"max_sentences": 51},
-    {"min_sentences": 2.5}, {"min_sentences": True},
+    {"min_sentences": 2.5}, {"min_sentences": True}, {"guide": "yes"}, {"guide": 1},
     {"max_chars": 99}, {"max_chars": 10001}, {"max_chars": "300"},
     {"extra": "a\nb"}, {"extra": "x" * 301}, {"extra": f"{st.OPEN} 끼워 넣기"}, {"extra": 5},
 ])
@@ -40,6 +41,26 @@ def test_check_accepts_the_edges():
     s = st.check({"min_sentences": 1, "max_sentences": 50, "max_chars": 100, "extra": "  짧게  "})
     assert s["max_chars"] == 100 and s["extra"] == "짧게"
     assert st.check({"max_chars": 10000})["max_chars"] == 10000
+
+
+def test_stored_legacy_defaults_upgrade_but_user_choices_stay():
+    legacy = {"min_sentences": 6, "max_sentences": 15, "max_chars": None, "markdown": True, "extra": ""}
+    assert st.upgrade_stored(legacy) == st.DEFAULTS
+    assert st.upgrade_stored({**legacy, "enabled": True}) == st.DEFAULTS      # 없앤 스위치가 남아 있어도
+    chosen = {**legacy, "max_sentences": 9}
+    assert st.upgrade_stored(chosen) == chosen                                  # 사용자가 바꾼 값은 그대로
+    assert st.check(st.upgrade_stored(chosen))["guide"] is True
+
+
+def test_runtime_config_upgrades_a_legacy_snapshot(tmp_path):
+    import json
+    from datalens.application.runtime_config import RuntimeConfig
+    path = tmp_path / "runtime.json"
+    path.write_text(json.dumps({"answer_style": {"min_sentences": 6, "max_sentences": 15, "max_chars": None,
+                                                 "markdown": True, "extra": ""}}))
+    from datalens.config import Settings
+    cfg = RuntimeConfig(Settings(_env_file=None, api_key="k", queryforge_api_key="q"), str(path))
+    assert cfg.answer_style() == st.DEFAULTS
 
 
 # ── apply: 바꾸지 않는 경우 ───────────────────────────────────────────
@@ -92,22 +113,40 @@ def test_enabled_replaces_only_the_zone():
 
 
 def test_markdown_on_gives_the_order_but_no_fixed_headings():
-    """2026-11-07 — 네 제목 틀을 없앴다(graphio `_answer_format` 과 같은 문구). 제목 설명까지 베끼고 수치만 늘어놓았다."""
+    """2026-11-07 — 네 제목 틀을 없앴다. 2026-12-14 — 길이는 질문 맞춤, 어순은 첫 문장 직답."""
     out, _ = st.apply(MSG, ON)
     zone = out[out.index(st.OPEN):out.index(st.CLOSE)]
     for h in ("## 결론", "## 근거", "## 영향 범위", "## 확인·조치"):
         assert h not in out
-    assert "첫 문장에서 결론을 말하고" in zone and "정해진 틀은 없다" in zone and "마크다운은 읽기 좋을 때 쓴다" in zone
-    assert "HTML 과 링크는 쓰지 않는다" in zone
+    assert "2~10문장 범위에서 질문에 맞는 길이로" in zone and "첫 문장에서 질문에 바로 답한다" in zone
+    assert "합쇼체" in zone and "제목은 쓰지 않는다" in zone and "HTML 과 링크는 쓰지 않는다" in zone
 
 
-def test_japanese_request_has_no_fixed_headings_either():
+def test_japanese_request_gets_a_japanese_zone_with_business_style():
+    """2026-12-14 — ja 요청이면 구역 문구를 일본어로 쓴다(한국어 지시가 직역투·한글로 새었다)."""
     for marker in ("답(answer_ko 값)은 **일본어**로", "답은 **일본어**로"):
         out, rec = st.apply(f"{marker}\n{ZONE}", ON)
         assert rec["lang"] == "ja"
+        zone = out[out.index(st.OPEN):out.index(st.CLOSE)]
         for h in ("## 結論", "## 根拠", "## 影響範囲", "## 確認・対処", "## 결론"):
             assert h not in out, (marker, h)
-        assert "첫 문장에서 결론을 말하고" in out
+        assert "最初の一文で質問に直接答える" in zone and "ビジネス日本語の「です・ます」調" in zone
+        assert "ご確認ください" in zone and "ハングルを一文字も混ぜない" in zone
+        assert "첫 문장" not in zone and "합쇼체" not in zone          # 표지 말고는 한국어 지시가 없다
+
+
+def test_guide_off_drops_order_and_tone_only():
+    out, _ = st.apply(MSG, {"guide": False})
+    zone = out[out.index(st.OPEN):out.index(st.CLOSE)]
+    assert "어순" not in zone and "합쇼체" not in zone
+    assert "질문에 맞는 길이로" in zone and "제목은 쓰지 않는다" in zone
+    ja, _ = st.apply(f"답은 **일본어**로\n{ZONE}", {"guide": False})
+    assert "文体" not in ja and "語順" not in ja and "回答は2〜10文" in ja
+
+
+def test_japanese_cap_is_written_in_japanese():
+    out, _ = st.apply(f"답은 **일본어**로\n{ZONE}", {"max_chars": 600, "markdown": False})
+    assert "回答全体は600字を超えない" in out and "平文の段落" in out
 
 
 def test_markdown_off_asks_for_plain_paragraphs():

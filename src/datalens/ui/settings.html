@@ -199,7 +199,8 @@ function styleRows(st, d) {
       <tr><td>최소 문장 수</td><td><input type="number" data-s="min_sentences" min="1" max="50" value="${st.min_sentences}"></td><td class="hint">기본 ${d.min_sentences}</td></tr>
       <tr><td>최대 문장 수</td><td><input type="number" data-s="max_sentences" min="1" max="50" value="${st.max_sentences}"></td><td class="hint">기본 ${d.max_sentences}</td></tr>
       <tr><td>글자 수 상한</td><td><input type="number" data-s="max_chars" min="100" max="10000" placeholder="제한 없음" value="${st.max_chars ?? ""}"></td><td class="hint">비우면 제한 없음 · 100~10000</td></tr>
-      <tr><td>마크다운</td><td>${sw('data-s="markdown"', st.markdown)}</td><td class="hint">켜면 결론·근거·영향 범위·확인·조치 네 제목과 목록 · 끄면 평문 문단</td></tr>
+      <tr><td>마크다운</td><td>${sw('data-s="markdown"', st.markdown)}</td><td class="hint">켜면 항목이 셋 이상일 때만 목록·굵게(제목 없음) · 끄면 평문 문단</td></tr>
+      <tr><td>어순·말투 지침</td><td>${sw('data-s="guide"', st.guide)}</td><td class="hint">첫 문장에 직답 → 근거 → 필요한 것만 덧붙임 · 한국어 합쇼체 / 일본어 ビジネス日本語(직역투 바꿔 쓰기 예시) · 일본어 요청이면 구역 전체를 일본어로 보낸다</td></tr>
       <tr><td>추가 지시</td><td colspan="2"><input data-s="extra" style="width:100%" maxlength="300" placeholder="(선택) 한 줄" value="${esc(st.extra)}"></td></tr>
     </table>`;
 }

@@ -414,7 +414,7 @@ class RuntimeConfig:
                 ][-PROMPT_EXTRA_HISTORY_LIMIT:]
             if isinstance(stored.get("answer_style"), dict):
                 try:
-                    self._answer_style = answer_style.check(stored["answer_style"])
+                    self._answer_style = answer_style.check(answer_style.upgrade_stored(stored["answer_style"]))
                 except answer_style.AnswerStyleError as exc:
                     LOG.warning("answer_style_load_failed", extra={"status": "failed", "error_code": type(exc).__name__})
         except (OSError, ValueError, AttributeError) as exc:

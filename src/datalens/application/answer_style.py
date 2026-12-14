@@ -8,8 +8,13 @@ graphio 는 AI 질의 지시 안에서 형식·길이 규칙(규칙 8)을 `[답�
   그래서 바꿔 끼우는 자리는 이번 메시지 본문이다.
 * **RCA 응답의 답변 형식은 여기 값이 정본이다**(2026-11-04 사용자 "꺼짐인데 실제로는 들어가 있다").
   예전의 `enabled`(바꿔 끼울지) 스위치는 없앴다 — "꺼짐"이 "형식 없음"이 아니라 "graphio 기본값
-  그대로"라는 뜻이라 화면과 실제가 다르게 읽혔다. 기본값은 graphio 기본값(6~15문장·마크다운)과 같고,
-  graphio 의 구역은 DataLens 없이 모델에 바로 붙을 때만 쓰이는 비상값이다.
+  그대로"라는 뜻이라 화면과 실제가 다르게 읽혔다. graphio 의 구역은 DataLens 없이 모델에 바로 붙을 때만
+  쓰이는 비상값이다.
+* **2026-12-14 기본값을 바꿨다 — 6~15문장 고정 틀 → 2~10문장 질문 맞춤 + 어순·말투 지침(`guide`).**
+  lab 실측(gemma4:12b, ko·ja 증거팩 질문 7종 × 변형 5종): 고정 틀은 "왜 끊겨?"에도 결론·근거·영향·조치를
+  다 쓴 14문장 보고서를 냈다. 질문 맞춤 문구만으로 길이가 40~50% 줄었고(graphio 검증기가 버린 줄 증가 없음),
+  일본어는 ビジネス日本語 지침과 직역투 바꿔 쓰기 예시를 줄 때 「〜となっております」「ご確認ください」로
+  옮겨 갔다. **ja 요청이면 구역 문구 자체를 일본어로 쓴다** — 한국어 지시가 답에 직역투·한글로 새어 나왔다.
 * 표지가 한 쌍이 아니면 **아무것도 바꾸지 않는다.** 이어 묻기는 질문만 보내므로 표지가 없고,
   첫 질문의 형식을 따라간다.
 * 표지 문자열은 graphio `ANSWER_FORMAT_OPEN/CLOSE` 와 같아야 한다. 저쪽을 바꾸면 여기도 바꾼다.
@@ -22,14 +27,26 @@ from typing import Any
 OPEN, CLOSE = "[답변 형식]", "[/답변 형식]"
 
 DEFAULTS: dict[str, Any] = {
-    "min_sentences": 6,
-    "max_sentences": 15,
+    "min_sentences": 2,
+    "max_sentences": 10,
     "max_chars": None,
     "markdown": True,
+    # 어순(첫 문장에 직답)·말투(ko 합쇼체 / ja ビジネス日本語) 지침을 구역에 넣는다
+    "guide": True,
     "extra": "",
 }
 
 RETIRED = frozenset({"enabled"})
+
+# 2026-12-14 이전 기본값. runtime.json 은 화면에서 저장하지 않아도 전체 값을 스냅샷으로 남기므로, 저장된 값이
+# 이것과 똑같으면 사용자가 고른 값이 아니라 옛 기본값으로 보고 새 기본값으로 올린다(`upgrade_stored`).
+LEGACY_DEFAULTS: dict[str, Any] = {"min_sentences": 6, "max_sentences": 15, "max_chars": None, "markdown": True, "extra": ""}
+
+
+def upgrade_stored(values: dict[str, Any]) -> dict[str, Any]:
+    """저장된 값이 옛 기본값 그대로면 새 기본값을, 아니면 그대로 돌려준다(검사는 `check` 가 한다)."""
+    kept = {k: v for k, v in values.items() if k not in RETIRED}
+    return dict(DEFAULTS) if kept == LEGACY_DEFAULTS else values
 
 
 class AnswerStyleError(ValueError):
@@ -46,6 +63,8 @@ def check(values: dict[str, Any]) -> dict[str, Any]:
     style = {**DEFAULTS, **values}
     if not isinstance(style["markdown"], bool):
         raise AnswerStyleError("markdown must be boolean")
+    if not isinstance(style["guide"], bool):
+        raise AnswerStyleError("guide must be boolean")
     lo, hi = style["min_sentences"], style["max_sentences"]
     if not all(isinstance(v, int) and not isinstance(v, bool) for v in (lo, hi)) or not 1 <= lo <= hi <= 50:
         raise AnswerStyleError("sentences must satisfy 1 <= min <= max <= 50")
@@ -67,25 +86,46 @@ def _lang(message: str) -> str:
     return "ja" if "**일본어**로" in message else "ko"
 
 
+_TEXT: dict[str, dict[str, str]] = {
+    "ko": {
+        "length": "8. 답은 {lo}~{hi}문장 범위에서 질문에 맞는 길이로 쓴다. 짧은 구어 질문(예: '왜 끊겨?')에는 범위의 짧은 쪽으로 "
+                  "핵심만, 설명·정리를 요청한 질문에는 필요한 만큼 쓴다.",
+        "order": "   어순: ① 첫 문장에서 질문에 바로 답한다(결론 + 가장 결정적인 근거 하나). ② 이어서 판단 근거. "
+                 "③ 묻지 않은 영향·조치·과거 비교는 꼭 필요한 것만 한 문장으로 덧붙인다.",
+        "tone": "   말투: 운영자에게 업무 보고하듯 '~입니다', '~로 판단됩니다', '~을 확인해 주십시오'의 합쇼체로 통일한다. "
+                "반말·해요체를 섞지 않는다. 증거 문장을 그대로 옮겨 적지 말고 풀어 쓴다. 번역투('~하는 것으로 보여집니다', "
+                "'~에 있어서', '~되어지다')를 쓰지 않고, 접속어(그래서·다만·한편)로 문장을 잇는다.",
+        "md": "   목록·굵게는 항목이 셋 이상 나란히 있을 때만 쓴다. 제목은 쓰지 않는다. HTML 과 링크는 쓰지 않는다.",
+        "plain": "   평문 문단으로 쓴다. 마크다운 기호(#, -, *, |, `)와 HTML·링크는 쓰지 않는다. 문단은 줄바꿈으로 나누고 "
+                 "문장마다 근거 증거 ID 를 괄호로 붙인다.",
+        "cap": "   답 전체는 {n}자를 넘기지 않는다.",
+    },
+    "ja": {
+        "length": "8. 回答は{lo}〜{hi}文の範囲で、質問に合った長さにする。短い口語の質問(例:「なぜ切れる？」)には範囲の短い側で"
+                  "要点だけ、説明・整理を求める質問には必要なだけ書く。",
+        "order": "   語順: ① 最初の一文で質問に直接答える(結論＋最も決定的な根拠1つ)。② 続けて判断の根拠。"
+                 "③ 聞かれていない影響・対応・過去比較は、必要なものだけ一文で添える。",
+        "tone": "   文体: 運用担当者への業務報告として、ビジネス日本語の「です・ます」調で統一する。常体(だ・である)、体言止めの文、"
+                "くだけた表現は使わない。韓国語の直訳調を避けて次のように書く: 「〜ことが有力です」→「〜が原因である可能性が高いと"
+                "考えられます」、「算出不可です」→「算出できておりません」、「確認してください」→「ご確認ください」、"
+                "「今日」→「本日」。「〜となっております」「〜と判断されます」を続けて使わない。ハングルを一文字も混ぜない"
+                "(「加入者」「異常兆候」「統合障害」など日本語の用語で書く)。",
+        "md": "   箇条書き・太字は項目が3つ以上並ぶときだけ使う。見出しは使わない。HTMLとリンクは使わない。",
+        "plain": "   平文の段落で書く。マークダウン記号(#, -, *, |, `)とHTML・リンクは使わない。段落は改行で分け、"
+                 "各文に根拠の証拠IDを括弧で付ける。",
+        "cap": "   回答全体は{n}字を超えない。",
+    },
+}
+
+
 def block(style: dict[str, Any], lang: str = "ko") -> str:
-    lo, hi = style["min_sentences"], style["max_sentences"]
-    lines = [OPEN]
-    if style["markdown"]:
-        # graphio `llm._answer_format` 과 같은 문구 — 순서만 주고 틀은 주지 않는다(2026-11-07)
-        lines += [
-            f"8. 답은 {lo}~{hi}문장으로 쓴다. 첫 문장에서 결론을 말하고, 왜 그렇게 판단했는지, 영향이 "
-            "어디까지인지, 무엇을 확인·조치할지를 운영자에게 말하듯 이어 쓴다.",
-            "   마크다운은 읽기 좋을 때 쓴다. 제목·목록·굵게·표를 쓸 수 있고 정해진 틀은 없다. "
-            "HTML 과 링크는 쓰지 않는다.",
-        ]
-    else:
-        lines += [
-            f"8. 답은 {lo}~{hi}문장의 평문 문단으로 쓴다. 결론 → 근거 → 영향 범위 → 확인·조치 순서로 쓰고 "
-            "문단은 줄바꿈으로 나눈다.",
-            "   마크다운 기호(#, -, *, |, `)와 HTML·링크는 쓰지 않는다. 문장마다 근거 증거 ID 를 괄호로 붙인다.",
-        ]
+    text = _TEXT["ja" if lang == "ja" else "ko"]
+    lines = [OPEN, text["length"].format(lo=style["min_sentences"], hi=style["max_sentences"])]
+    if style.get("guide", True):
+        lines += [text["order"], text["tone"]]
+    lines.append(text["md"] if style["markdown"] else text["plain"])
     if style["max_chars"]:
-        lines.append(f"   답 전체는 {style['max_chars']}자를 넘기지 않는다.")
+        lines.append(text["cap"].format(n=style["max_chars"]))
     if style["extra"]:
         lines.append(f"   {style['extra']}")
     lines.append(CLOSE)
