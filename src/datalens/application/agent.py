@@ -149,6 +149,22 @@ def _ratios(arguments: dict[str, Any], payload: dict[str, Any]) -> dict[str, str
     return out
 
 
+def _partial_group_hint(arguments: dict[str, Any], payload: dict[str, Any]) -> str | None:
+    """묶음 집계 결과가 preview 에 다 안 들어왔으면, 그 일부로 답하지 말고 다시 조회하라는 한 줄.
+
+    로컬 12b 실측 D5(2026-12-14): Q4 는 분 단위로 묶어 210행 중 100행만 보고 16·17시대를 「データなし」,
+    Q5 는 정렬 없는 1000+ 행 중 앞 100행에서 상위 3을 골랐다. notice 의 "showing 100 of 210" 만으로는 멈추지 않았다."""
+    if not arguments.get("aggregations") or not arguments.get("group_by"):
+        return None
+    total, preview = payload.get("row_count"), payload.get("preview")
+    if not isinstance(total, int) or not isinstance(preview, list) or total <= len(preview):
+        return None
+    return (f"PARTIAL: only {len(preview)} of {total}{'+' if total >= 1000 else ''} grouped rows are shown. "
+            "Do not total, rank or describe a trend from these rows — re-query so the whole answer fits: "
+            "top N → order_by the aggregation alias desc + limit N; per hour/day → "
+            "group_by {\"column\":T,\"bucket\":\"hour\"|\"day\",\"alias\":A} instead of the raw time column.")
+
+
 def _aggregation_meaning(arguments: dict[str, Any]) -> list[str]:
     """query 인자의 집계마다 `별칭 = 계산식` 한 줄. 집계가 없으면 빈 목록."""
     lines: list[str] = []
@@ -1173,6 +1189,10 @@ class BoundedAgent:
                         # 근거 수집 뒤에 붙인다 — 고친 자리의 색인 숫자가 근거로 잡히면 안 된다.
                         # 모델에 알려 다음 호출부터 바른 모양을 쓰게 한다.
                         bounded["arguments_normalized"] = list(fixes)
+                    partial = _partial_group_hint(tool_arguments, bounded) if call.name == "query" else None
+                    if partial:
+                        # 근거 수집 뒤 — 행 수 숫자가 근거로 잡히면 안 된다
+                        bounded["partial"] = partial
                     if call.name == "query":
                         # 근거 수집 뒤에 붙인다 — 조건 값(where)의 숫자가 근거로 잡히면 안 된다
                         # 설명은 보조 정보다 — 만들다 실패해도 받은 조회 결과를 버리지 않는다(`_scope_note` 와 같은 결)

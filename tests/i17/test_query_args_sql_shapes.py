@@ -93,3 +93,15 @@ def test_d4_grouped_limit_without_order_gets_desc_order() -> None:
     untouched, _ = normalize({"aggregations": [{"alias": "n", "function": "count"}], "group_by": ["ENB_ID"], "limit": 3,
                               "order_by": [{"column": "n", "direction": "asc"}], "source": {"table": "T"}})
     assert untouched["order_by"] == [{"column": "n", "direction": "asc"}]
+
+
+def test_d5_grouped_by_non_time_column_gets_desc_order_but_time_trend_is_untouched() -> None:
+    """로컬 12b D5 Q5 — group_by ENB_ID 에 정렬·limit 이 없어 1000+ 행의 앞 20행에서 상위 3 을 골랐다."""
+    keys = {"PM_COR_LTE_CALL_1M": ["EVENT_TIME"]}
+    base = {"aggregations": [{"alias": "TOTAL_FAIL_SUBS", "column": "FAIL_SUBS", "function": "sum"}],
+            "partition_scope": {"kind": "time_range", "column": "EVENT_TIME", "from": "a", "to": "b"},
+            "source": {"table": "PM_COR_LTE_CALL_1M"}}
+    fixed, _ = normalize({**base, "group_by": ["ENB_ID"], "select": ["ENB_ID"]}, keys)
+    assert fixed["order_by"] == [{"column": "TOTAL_FAIL_SUBS", "direction": "desc"}]
+    trend, _ = normalize({**base, "group_by": ["EVENT_TIME"]}, keys)
+    assert "order_by" not in trend

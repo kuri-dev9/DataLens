@@ -194,3 +194,14 @@ def test_ratios_for_single_row_totals() -> None:
     assert _ratios(args, {"preview": [{"A": 475921, "S": 471557}]}) == {"S / A": "99.08%"}
     assert _ratios({**args, "group_by": ["X"]}, {"preview": [{"A": 1, "S": 1}]}) == {}
     assert _ratios(args, {"preview": [{"A": 1, "S": 1}, {"A": 2, "S": 1}]}) == {}
+
+
+def test_partial_group_hint_only_when_grouped_rows_are_cut() -> None:
+    """로컬 12b D5 Q4·Q5 — 묶음 결과 일부(20/210)로 추이·순위를 답했다."""
+    from datalens.application.agent import _partial_group_hint
+
+    args = {"aggregations": [{"alias": "s", "column": "X", "function": "sum"}], "group_by": ["EVENT_TIME"]}
+    hint = _partial_group_hint(args, {"row_count": 210, "preview": [{}] * 20})
+    assert hint and "20 of 210" in hint and "bucket" in hint
+    assert _partial_group_hint(args, {"row_count": 4, "preview": [{}] * 4}) is None
+    assert _partial_group_hint({"aggregations": args["aggregations"]}, {"row_count": 210, "preview": [{}] * 20}) is None

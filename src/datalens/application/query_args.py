@@ -99,6 +99,15 @@ def normalize(arguments: Any, partition_keys: dict[str, list[str]] | None = None
 
     _fix_sql_shapes(fixed, notes)
 
+    # 시간 아닌 열로 묶은 집계에 order_by 가 없으면 첫 집계값 내림차순 (로컬 12b D5 Q5 — 정렬 없는 1000+ 행의 앞
+    # 20행에서 상위 3 을 골랐다). 행 집합은 같고 순서만 정해진다. 파티션 키(시간 열)로 묶은 추이는 건드리지 않는다
+    aggregations = [a for a in fixed.get("aggregations") or () if isinstance(a, dict) and a.get("alias")]
+    group_by = fixed.get("group_by")
+    if (isinstance(group_by, list) and group_by and aggregations and not fixed.get("order_by") and isinstance(keys, list)
+            and all(isinstance(g, str) and g not in keys for g in group_by)):
+        fixed["order_by"] = [{"column": aggregations[0]["alias"], "direction": "desc"}]
+        notes.append(f"order_by: 빠짐 → {aggregations[0]['alias']} 내림차순(큰 묶음부터 보이게)")
+
     filters = fixed.get("filters")
     if isinstance(filters, list):
         fixed["filters"] = {"all": filters}
