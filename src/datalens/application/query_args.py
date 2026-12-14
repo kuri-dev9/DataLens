@@ -33,6 +33,7 @@ QueryForge 가 실행 단계에서 거절한 경우(`INVALID_QUERY_SPEC` · `det
 
 from __future__ import annotations
 
+import re
 from copy import deepcopy
 from typing import Any
 
@@ -95,6 +96,8 @@ def normalize(arguments: Any, partition_keys: dict[str, list[str]] | None = None
             and isinstance(keys, list) and len(keys) == 1):
         scope["column"] = keys[0]
         notes.append(f"partition_scope/column: 빠짐 → 표 {table} 의 파티션 키 {keys[0]}")
+
+    _fix_sql_shapes(fixed, notes)
 
     filters = fixed.get("filters")
     if isinstance(filters, list):
@@ -159,6 +162,125 @@ def normalize(arguments: Any, partition_keys: dict[str, list[str]] | None = None
             else:
                 fixed.pop("select")
     return fixed, notes
+
+
+_SQL_AGGREGATE = re.compile(r"^\s*(sum|count|mean|avg|min|max|stddev|variance)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*|\*)\s*\)\s*(?:as\s+([A-Za-z_][A-Za-z0-9_]*))?\s*$", re.I)
+_RANGE_OPERATORS = {"between"}
+
+
+def _fix_sql_shapes(fixed: dict[str, Any], notes: list[str]) -> None:
+    """SQL 버릇으로 쓴 모양을 QuerySpec 으로 — 뜻이 하나뿐인 것만 (ADR-042 재실측 2026-12-14).
+
+    규칙을 받지 않고 바로 부른 query 가 이 모양으로 거부되고, 고치다가 복구 예산(5)을 다 써 도구 한도로 끝났다
+    (Q4·Q5·Q7). 집계 함수 대문자 · select 의 "열" 문자열 · "SUM(X) as y" · 열 이름을 키로 쓴 filters/partition_scope.
+    """
+    # 1) aggregations 의 function 대문자 → 소문자 ("SUM" 과 "sum" 은 같은 뜻)
+    for index, item in enumerate(fixed.get("aggregations") or ()):
+        if isinstance(item, dict) and isinstance(item.get("function"), str) and item["function"] != item["function"].lower():
+            notes.append(f"aggregations/{index}/function: {item['function']} → {item['function'].lower()}")
+            item["function"] = item["function"].lower()
+    # 2) select 의 문자열 — 열 이름은 {"column"}, "SUM(X) as y" 는 aggregations 로
+    select = fixed.get("select")
+    if isinstance(select, list) and any(isinstance(item, str) for item in select):
+        kept: list[Any] = []
+        for item in select:
+            if not isinstance(item, str):
+                kept.append(item)
+                continue
+            match = _SQL_AGGREGATE.match(item)
+            if match:
+                function, column, alias = match.group(1).lower(), match.group(2), match.group(3)
+                function = "mean" if function == "avg" else function
+                aggregation: dict[str, Any] = {"function": function, "alias": alias or f"{function}_{column}".replace("*", "all")}
+                if column != "*":
+                    aggregation["column"] = column
+                fixed.setdefault("aggregations", []).append(aggregation)
+                notes.append(f"select: {item!r} → aggregations {aggregation}")
+            elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", item.strip()):
+                kept.append({"column": item.strip()})
+                notes.append(f"select: {item!r} → {{column}}")
+            else:
+                kept.append(item)
+        if kept:
+            fixed["select"] = kept
+        else:
+            fixed.pop("select")
+    # 2b) group_by 의 SQL 시간 함수 → 시간 버킷 (DATE_FORMAT(T,'%Y-%m-%d %H') · HOUR(T) · DATE(T)) — Q4 UNKNOWN_COLUMN
+    group_by = fixed.get("group_by")
+    if isinstance(group_by, list):
+        for index, item in enumerate(group_by):
+            bucket = _sql_time_bucket(item) if isinstance(item, str) else None
+            if bucket:
+                group_by[index] = bucket
+                notes.append(f"group_by/{index}: {item!r} → 시간 버킷 {bucket['bucket']}")
+                # 버킷에 쓴 원본 열을 select 에 두면 거부된다 — 같은 열은 뺀다
+                if isinstance(fixed.get("select"), list):
+                    fixed["select"] = [c for c in fixed["select"] if not (isinstance(c, dict) and c.get("column") == bucket["column"])] or None
+                    if fixed["select"] is None:
+                        fixed.pop("select")
+    # 3) filters {"COL": {"operator": .., "value": ..}} → {"all": [{"column": "COL", ...}]}
+    filters = fixed.get("filters")
+    if isinstance(filters, dict) and filters and not ({"all", "any_groups"} & set(filters)) and "column" not in filters \
+            and all(isinstance(value, dict) and "operator" in value for value in filters.values()):
+        conditions = []
+        for column, condition in filters.items():
+            conditions.append(_range_condition({"column": column, **condition}))
+        fixed["filters"] = {"all": conditions}
+        notes.append("filters: {열: 조건} → {all: [조건]}")
+    elif isinstance(filters, dict) and isinstance(filters.get("all"), list):
+        filters["all"] = [_range_condition(c) if isinstance(c, dict) else c for c in filters["all"]]
+    # 4) partition_scope {"COL": {"operator": "between", "value": [a, b]}} → time_range
+    scope = fixed.get("partition_scope")
+    if isinstance(scope, dict) and "kind" not in scope and len(scope) == 1:
+        (column, condition), = scope.items()
+        if isinstance(condition, dict) and condition.get("operator") in _RANGE_OPERATORS:
+            bounds = _range_condition({"column": column, **condition})
+            if "value_from" in bounds and "value_to" in bounds:
+                fixed["partition_scope"] = {"kind": "time_range", "column": column, "from": bounds["value_from"], "to": bounds["value_to"]}
+                notes.append("partition_scope: {열: between} → time_range")
+    # 5) 같은 열의 eq 를 AND 로 여럿 — 늘 0행이다. 모델의 뜻은 「이 값들 중 하나」라 in 하나로 (ADR-042 열린 항목)
+    filters = fixed.get("filters")
+    if isinstance(filters, dict) and isinstance(filters.get("all"), list):
+        by_column: dict[str, list[int]] = {}
+        for index, condition in enumerate(filters["all"]):
+            if isinstance(condition, dict) and condition.get("operator") == "eq" and "value" in condition:
+                by_column.setdefault(str(condition.get("column")), []).append(index)
+        for column, indexes in by_column.items():
+            if len(indexes) < 2:
+                continue
+            values = [filters["all"][index]["value"] for index in indexes]
+            merged = {"column": column, "operator": "in", "values": values}
+            filters["all"] = [c for index, c in enumerate(filters["all"]) if index not in indexes[1:]]
+            filters["all"][indexes[0]] = merged
+            notes.append(f"filters: {column} eq 여러 개(AND, 늘 0행) → in {values}")
+
+
+_DATE_FORMAT = re.compile(r"^\s*date_format\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*['\"]([^'\"]+)['\"]\s*\)\s*$", re.I)
+_TIME_FN = re.compile(r"^\s*(hour|date|minute|month)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*$", re.I)
+
+
+def _sql_time_bucket(text: str) -> dict[str, str] | None:
+    match = _DATE_FORMAT.match(text)
+    if match:
+        column, fmt = match.groups()
+        unit = "minute" if "%i" in fmt else "hour" if "%H" in fmt or "%h" in fmt else "day" if "%d" in fmt else "month" if "%m" in fmt else None
+        return {"column": column, "bucket": unit, "alias": unit.upper()} if unit else None
+    match = _TIME_FN.match(text)
+    if match:
+        fn, column = match.group(1).lower(), match.group(2)
+        unit = {"hour": "hour", "date": "day", "minute": "minute", "month": "month"}[fn]
+        return {"column": column, "bucket": unit, "alias": unit.upper()}
+    return None
+
+
+def _range_condition(condition: dict[str, Any]) -> dict[str, Any]:
+    """between 의 value [a, b] → value_from/value_to."""
+    if condition.get("operator") in _RANGE_OPERATORS and "value_from" not in condition:
+        value = condition.get("value")
+        if isinstance(value, (list, tuple)) and len(value) == 2:
+            rest = {key: item for key, item in condition.items() if key != "value"}
+            return {**rest, "value_from": value[0], "value_to": value[1]}
+    return condition
 
 
 def _fix_conditions(conditions: list[Any], path: str, notes: list[str]) -> None:

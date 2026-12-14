@@ -107,6 +107,10 @@ GET /v1/sessions/dls_VSd3ZJGpdrbga3RZ1UZFRa2O/turns?after=0&limit=50
 
 ### 대화 이력 (ADR-041)
 
+agent 모드의 시스템 지시문은 DataLens 고유 규칙 + QueryForge 도구 안내(이름·한 줄 용도) + 업무 용어 사전이다(ADR-042).
+도구 사용 규칙은 모델이 `get_tool_spec` 으로 받는다. 매 요청 싣는 단계는 설정 화면 `guide_always`(index | brief)로 바꾼다.
+용어 사전은 QueryForge 설명 오버레이(`QUERYFORGE_DESCRIPTIONS_FILE`)의 `glossary` 에서 온다.
+
 agent 모드는 세션의 지난 대화를 이렇게 싣는다(설정 화면 `history_chars`, 기본 8,000자 · 0 이면 예전처럼 항목 수만).
 
 - 지난 user 항목은 **질문만**(`display_question` → 표지로 찾은 질문 → 원문 순). 지금 메시지는 원문 그대로다.

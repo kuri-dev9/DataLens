@@ -138,8 +138,8 @@ const MODE_INFO = {
 };
 // [이름, 무엇인가, 효과]. <b>실측</b> · <em>추정</em> 을 구분해 적는다.
 const CONTEXT_INFO = {
-  system_prompt:   ["시스템 프롬프트", "일반은 prompts/<locale>/system.txt(조회 지침 5.8KB), RCA 응답은 evidence.txt(자료만으로 답하라, 약 400자)",
-                    "일반에서 끄면 파티션·기간 규칙을 몰라 도구 인자 오류가 늘어난다 <em>추정</em> · RCA 응답에서 끄면 \"자료 밖 단정 금지\" 지시가 빠진다 <em>추정</em>"],
+  system_prompt:   ["시스템 프롬프트", "일반은 prompts/<locale>/system.txt(DataLens 고유 규칙 약 1.1천 자) + QueryForge 도구 안내 + 용어 사전(ADR-042), RCA 응답은 evidence.txt(자료만으로 답하라, 약 400자)",
+                    "일반에서 끄면 도구 안내·용어 사전도 빠진다 <em>추정</em> · RCA 응답에서 끄면 \"자료 밖 단정 금지\" 지시가 빠진다 <em>추정</em>"],
   session_context: ["세션 맥락", "now·today·활성 테이블·데이터셋 목록. RCA 응답에서는 시각만 싣는다",
                     "\"오늘·어제\" 같은 상대 기간 해석에 쓰인다. 수백 자 수준 <em>추정</em>"],
   memory:          ["메모리(회상 힌트)", "성공한 조회 계획 회상. DATALENS_MEMORY_ENABLED=false 이면 켜도 없다",
@@ -150,6 +150,8 @@ const CONTEXT_INFO = {
                     "항목마다 그 질문·답 길이만큼 입력이 는다. 첫 턴에 증거를 보낸 이어 묻기는 그 턴이 창 밖으로 밀리면 증거를 잃는다"],
   history_chars:   ["이전 문답 글자 예산", "0 = 끔(항목 수만). 켜면 지난 질문은 <b>질문만</b> 싣고, 최신부터 이 글자 안에서 싣고, 넘친 앞부분은 「질문 / 답 앞부분」 줄 요약으로 싣는다(ADR-041)",
                     "10턴 대화 뒤 앞 턴 질문 — 지금 방식(6항목) 0/5 정답 · 질문만 10턴 5/5 정답, 프롬프트 8,349→7,555토큰 <b>실측 12-14</b> · gemma4 는 프롬프트 캐시가 부분 재사용되지 않아 이력 글자는 매 턴 그대로 시간이다(12b 약 200토큰/초) <b>실측 12-14</b>"],
+  guide_always:    ["매 요청 싣는 도구 안내", "QueryForge guide(ADR-042) · index: 도구 이름·한 줄 용도만, 규칙은 모델이 get_tool_spec 으로 받는다 · brief: 핵심 도구(schema·query)의 꼭 지킬 규칙까지 매번",
+                    "index 는 약 800자, brief 는 약 1,500자 더 <b>실측 12-14</b> · 12b 에서 index + 용어 사전이 건수 정답 11/14, 지금 방식 4/14 <b>실측 12-14</b> · 기본 brief — index 만 싣자 첫 query 를 규칙 없이 써 상위 N 을 미리보기에서 골랐다 <b>실측 12-14</b>"],
 };
 const PARAM_INFO = {
   temperature: ["temperature", "낮을수록 같은 질문에 같은 답. 높이면 표현이 다양해지는 대신 수치·근거를 틀리게 옮길 위험이 커진다 <em>추정</em>"],
@@ -216,6 +218,7 @@ function renderSettings() {
     let input;
     if (key === "tools") input = `<select data-k="${key}">${["off","lazy","summary","full"].map(v => `<option ${v===item.value?"selected":""}>${v}</option>`).join("")}</select>`;
     else if (key === "history_items") input = `<input type="number" min="0" max="${state.history_store_limit}" data-k="${key}" value="${item.value}">`;
+    else if (key === "guide_always") input = `<select data-k="${key}">${["index","brief"].map(v => `<option ${v===item.value?"selected":""}>${v}</option>`).join("")}</select>`;
     else if (key === "history_chars") input = `<input type="number" min="0" max="60000" step="500" data-k="${key}" value="${item.value}">`;
     else input = sw(`data-k="${key}"`, item.value);
     const [name, what, eff] = CONTEXT_INFO[key];

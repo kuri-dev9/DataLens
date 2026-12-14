@@ -46,6 +46,10 @@ services:
       # 경로는 **컨테이너 안 경로**다. 아래 volumes 가 `config/` 디렉터리를
       # `/etc/queryforge` 로 마운트한다.
       QUERYFORGE_DATABASES_FILE: /etc/queryforge/databases.yaml
+      # 설명 오버레이(Domain Pack) — 표·컬럼 설명과 업무 용어 사전(glossary). DataLens 는 QueryForge guide 로
+      # 받아 매 요청에 싣는다(QF ADR-035 · DataLens ADR-042). 비우면 용어 사전 없이 동작한다.
+      # 예시: ../QueryForge/config/descriptions.yaml.example 을 같은 디렉터리의 descriptions.yaml 로 복사
+      QUERYFORGE_DESCRIPTIONS_FILE: ${QUERYFORGE_DESCRIPTIONS_FILE:-}
       # 설정 화면 http://localhost:20001/ui (QueryForge ADR-034). **인증이 없다** — 아래 ports 의
       # 127.0.0.1 바인딩이 유일한 경계다. QUERYFORGE_BIND_HOST 를 올리는 환경에서는 이 값을 끈다.
       QUERYFORGE_UI_ENABLED: ${QUERYFORGE_UI_ENABLED:-y}

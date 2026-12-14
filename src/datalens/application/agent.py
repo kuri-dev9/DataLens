@@ -15,7 +15,8 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import relevance
 
 from datalens.domain.session import Session
-from datalens.prompts import load_system_prompt
+from datalens.prompts import core_prompt, load_system_prompt, memory_guide
+from datalens.ports.tool_guide import ToolGuidePort
 from datalens.application.runtime_config import HISTORY_STORE_LIMIT, Mode, Profile, RuntimeConfig
 from datalens.ports.llm import (
     AssistantTurn,
@@ -115,6 +116,37 @@ def _group_key(item: Any) -> str:
     if item.get("bucket"):
         return f"{name} = time({item.get('column')}, {item['bucket']})"
     return str(name)
+
+
+#: 비율을 미리 계산해 싣는 한도 — 한 행 결과(그룹 없음)의 합계·건수 집계가 이 개수 이하일 때만
+RATIO_MAX_AGGREGATES = 4
+
+
+def _ratios(arguments: dict[str, Any], payload: dict[str, Any]) -> dict[str, str]:
+    """한 행 집계 결과의 합계·건수 둘씩의 비율(작은 값 ÷ 큰 값 × 100, 소수 둘째 자리).
+
+    모델이 손으로 나눈 성공률이 매번 틀렸다(471,557 ÷ 475,921 → 98.8%, 실제 99.08% · 재실측 2026-12-14 Q1·Q2·Q7).
+    QueryForge 집계에는 나눗셈이 없다 — 데이터를 다 주고 판단만 하게, 비율도 계산해서 준다(ADR-042)."""
+    if arguments.get("group_by"):
+        return {}
+    aliases = [str(item.get("alias")) for item in arguments.get("aggregations") or ()
+               if isinstance(item, dict) and item.get("function") in ("sum", "count") and item.get("alias")]
+    if not 2 <= len(aliases) <= RATIO_MAX_AGGREGATES:
+        return {}
+    preview = payload.get("preview")
+    if not isinstance(preview, list) or len(preview) != 1 or not isinstance(preview[0], dict):
+        return {}
+    row = preview[0]
+    values = {alias: row.get(alias) for alias in aliases}
+    out: dict[str, str] = {}
+    for a in aliases:
+        for b in aliases:
+            va, vb = values[a], values[b]
+            if a == b or not isinstance(va, (int, float)) or not isinstance(vb, (int, float)) or isinstance(va, bool):
+                continue
+            if 0 <= va <= vb and vb > 0:
+                out[f"{a} / {b}"] = f"{va / vb * 100:.2f}%"
+    return out
 
 
 def _aggregation_meaning(arguments: dict[str, Any]) -> list[str]:
@@ -515,12 +547,58 @@ _RESUMED_NOTICE = {
 }
 
 
-_LAZY_HINT = {
-    "ko": "[도구 정의] 도구 목록의 정의는 요약본이다(이름·한 줄 설명·최상위 인자). 인자 구조가 확실하지 않으면 "
-          f"그 도구를 부르기 전에 {TOOL_SPEC_NAME}(name)으로 전체 정의를 받아라. 한 번 받은 정의는 이후 도구 목록에 그대로 실린다.",
-    "ja": "[ツール定義] ツール一覧の定義は要約版です(名前・一行説明・最上位の引数)。引数の構造が確かでなければ、"
-          f"そのツールを呼ぶ前に {TOOL_SPEC_NAME}(name) で完全な定義を受け取ってください。一度受け取った定義は以後のツール一覧にそのまま載ります。",
+def _slim_schema(node: Any, depth: int = 0) -> Any:
+    """get_tool_spec 응답의 인자 스키마에서 깊은 설명·제목을 뺀다(구조·enum·required 는 그대로) — ADR-042 결정 3."""
+    if isinstance(node, dict):
+        return {key: _slim_schema(value, depth + 1) for key, value in node.items()
+                if not (key in ("description", "title", "examples", "$schema", "$id") and depth > 0)}
+    if isinstance(node, list):
+        return [_slim_schema(value, depth + 1) for value in node]
+    return node
+
+
+#: QueryForge tools/list 설명 첫 줄의 안내 — DataLens 는 guide 도구를 모델에 주지 않으므로 지운다
+_QF_GUIDE_POINTER = " Rules: guide level=full."
+
+_COMPACT_NOTE = {
+    "ko": "앞 단계 결과의 요약본 — 컬럼 설명이 더 필요하면 schema 를 name_pattern 으로 다시 부른다",
+    "ja": "前の段階の結果の要約版 — カラム説明がさらに必要なら schema を name_pattern 付きで再度呼ぶ",
 }
+
+
+def _compact_schema_result(content: str, locale: str) -> str:
+    """지난 단계 schema 결과의 요약본(컬럼 이름:타입, 파티션 키·보유 구간) — ADR-042 결정 4."""
+    try:
+        body = json.loads(content)
+    except ValueError:
+        return content
+    if not isinstance(body, dict) or "action" not in body:
+        return content
+    out: dict[str, Any] = {key: body[key] for key in ("ok", "action", "table", "partitioned", "error") if key in body}
+    if isinstance(body.get("partition"), dict):
+        out["partition"] = {key: body["partition"][key] for key in ("keys", "data_range", "max_range_days") if key in body["partition"]}
+    if isinstance(body.get("columns"), list):
+        out["columns"] = [
+            f"{column.get('name')}:{column.get('type')}" if "table" not in column
+            else f"{column.get('table')}.{column.get('column') or column.get('name')}"
+            for column in body["columns"] if isinstance(column, dict)
+        ]
+    if isinstance(body.get("tables"), list):
+        out["tables"] = [table.get("name") for table in body["tables"] if isinstance(table, dict)]
+    out["note"] = _COMPACT_NOTE.get(locale, _COMPACT_NOTE["ko"])
+    return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+
+
+def _compact_messages(messages: list[ProviderMessage], locale: str) -> list[ProviderMessage]:
+    """마지막 도구 결과를 뺀 앞 단계 schema 결과를 요약본으로 — 단계마다 다시 읽는 글자를 줄인다.
+
+    실측(2026-12-14): describe_table 한 번(70개 컬럼·설명 약 1.2만 자)이 이후 모든 단계에서 다시 읽혔다."""
+    last_tool = max((index for index, item in enumerate(messages) if item.role == "tool"), default=-1)
+    return [
+        replace(item, content=_compact_schema_result(item.content, locale))
+        if item.role == "tool" and index != last_tool and item.tool_name == "schema" else item
+        for index, item in enumerate(messages)
+    ]
 
 
 class AgentError(RuntimeError):
@@ -639,8 +717,16 @@ class BoundedAgent:
         runtime: RuntimeConfig | None = None,
         structured_retry_min_eval: int = 100,
         conversations: Any = None,
+        tool_guide: ToolGuidePort | None = None,
     ) -> None:
         self._provider = provider
+        if tool_guide is None:
+            # 주입이 없으면(시험·단독 실행) 이미지에 묶인 스냅샷만 쓴다 — QueryForge 에 묻지 않는다
+            from datalens.infrastructure.tool_guide import QueryForgeToolGuide
+
+            tool_guide = QueryForgeToolGuide(None, "")
+        # QueryForge 도구 사용 안내(ADR-042). 문구 정본은 QueryForge guide — 여기서는 싣는 시점만 정한다
+        self._tool_guide = tool_guide
         # 대화 저장소(ADR-038) — 이력 창 밖 앞 턴 요약의 출처(ADR-041). None 이면 실행 상태 이력만 쓴다
         self._conversations = conversations
         # 빈 출력의 생성 토큰이 이 값 이상이면 query 호출이 깨진 것으로 보고 강제 조회(`format`)로 한 번 받는다.
@@ -675,8 +761,10 @@ class BoundedAgent:
                 tools = tuple(await self._queryforge.discover_tools(self._remaining(deadline)))
             except (TimeoutError, QueryForgeUnavailable) as exc:
                 raise AgentUpstreamUnavailable("QueryForge capability discovery failed") from exc
+        if tools:
+            await self._tool_guide.ensure_fresh()
         tool_map = {tool.name: tool for tool in tools}
-        # lazy 모드에서 전체 정의를 받은 도구. 세션에 남아 다음 턴에도 펼쳐진 채로 간다.
+        # lazy 모드에서 전체 정의를 받은 도구. ADR-042 부터 도구 목록에 펼치지 않는다(그 턴 대화에만 남는다).
         expanded: list[str] = [name for name in session.expanded_tools if name in tool_map]
         sent_tools = self._sent_tools(tools, profile.tools, expanded)
         spec_calls = 0
@@ -744,6 +832,7 @@ class BoundedAgent:
                 step.clear()
                 step.update({"index": tool_count + 1, "tool": "llm"})
                 sent_tools = () if final_without_tools else self._sent_tools(tools, profile.tools, expanded)
+                sending = _compact_messages(messages, session.locale) if profile.tools == "lazy" else messages
                 try:
                     if pending_structured:
                         pending_structured = False
@@ -753,7 +842,7 @@ class BoundedAgent:
                                                            structured_retry, message)
                     elif event_sink is not None and hasattr(self._provider, "complete_stream"):
                         turn = await self._provider.complete_stream(
-                            messages,
+                            sending,
                             sent_tools,
                             deadline,
                             policy,
@@ -761,7 +850,7 @@ class BoundedAgent:
                             lambda data: event_sink("progress", data),
                         )
                     else:
-                        turn = await self._provider.complete(messages, sent_tools, deadline, policy)
+                        turn = await self._provider.complete(sending, sent_tools, deadline, policy)
                 except LLMTimeout as exc:
                     step["upstream_code"] = "LLM_IDLE_TIMEOUT"
                     step["detail"] = str(exc)
@@ -1071,6 +1160,11 @@ class BoundedAgent:
                     step.clear()
                     plan.append({"tool": call.name, "intent": deepcopy(intent)})
                     bounded = self._bounded_tool_result(result)
+                    if call.name == "query":
+                        # 근거 수집 **앞**에 붙인다 — 계산해 준 비율은 답에 써도 되는 근거다
+                        ratios = _ratios(tool_arguments, bounded)
+                        if ratios:
+                            bounded["ratios"] = ratios
                     collect_facts(
                         {key: value for key, value in bounded.items() if key not in _NON_FACT_KEYS},
                         facts,
@@ -1536,8 +1630,22 @@ class BoundedAgent:
             return tuple(self._summarize_tool(tool) for tool in tools)
         if level != "lazy" or not tools:
             return tools
-        sent = tuple(tool if tool.name in expanded else self._lazy_tool(tool) for tool in tools)
+        # ADR-042 결정 3: 받은 정의를 도구 목록에 펼쳐 두지 않는다 — 펼친 query 정의(약 1.25만 자)가 이후 모든
+        # 단계에서 다시 읽혔다. 정의는 get_tool_spec 응답으로 그 턴 대화에만 남는다(expanded 는 기록만)
+        sent = tuple(self._guided_lazy_tool(tool) for tool in tools)
         return (*sent, self._tool_spec_definition(tools))
+
+    def _guided_lazy_tool(self, tool: QueryForgeToolDefinition) -> QueryForgeToolDefinition:
+        lazy = self._lazy_tool(tool)
+        summary = self._tool_guide.rules(tool.name, "index")
+        if not summary:
+            return lazy
+        # QueryForge 설명의 첫 예시 줄을 함께 둔다 — 한 줄 용도만 남겼더니 schema list_tables 에 엉뚱한 인자를 넣어
+        # 같은 호출을 10번 되풀이했다(재실측 2026-12-14 Q2). 예시 한 줄이 인자 모양을 알려 준다
+        _, _, examples = tool.description.replace(_QF_GUIDE_POINTER, "").partition("\n")
+        example = examples.strip().split("\n", 1)[0][:200]
+        head = f"{summary} {example}".strip() if example else summary
+        return replace(lazy, description=f"{head} (요약본 — 사용 규칙·전체 정의는 {TOOL_SPEC_NAME})")
 
     @staticmethod
     def _lazy_tool(tool: QueryForgeToolDefinition) -> QueryForgeToolDefinition:
@@ -1571,9 +1679,8 @@ class BoundedAgent:
             },
         )
 
-    @staticmethod
     def _tool_spec_message(
-        arguments: Any, tool_map: dict[str, QueryForgeToolDefinition], expanded: list[str]
+        self, arguments: Any, tool_map: dict[str, QueryForgeToolDefinition], expanded: list[str]
     ) -> ProviderMessage:
         name = arguments.get("name") if isinstance(arguments, dict) else None
         tool = tool_map.get(name) if isinstance(name, str) else None
@@ -1585,16 +1692,24 @@ class BoundedAgent:
             body = {
                 "ok": True,
                 "tool": tool.name,
-                "description": tool.description,
-                "input_schema": tool.input_schema,
-                "note": "이제 이 도구의 전체 정의가 도구 목록에도 실린다",
+                "usage_rules": self._tool_guide.rules(tool.name, "full"),
+                "description": tool.description.replace(_QF_GUIDE_POINTER, ""),
+                "input_schema": _slim_schema(tool.input_schema),
+                "note": "이 정의와 규칙은 이번 질문 동안 위에 남아 있다. 다음 질문에서 다시 필요하면 다시 요청한다",
             }
+            if not body["usage_rules"]:
+                del body["usage_rules"]
         return ProviderMessage("tool", json.dumps(body, ensure_ascii=False, separators=(",", ":")), tool_name=TOOL_SPEC_NAME)
 
-    @staticmethod
-    def _with_definition(message: ProviderMessage, tool: QueryForgeToolDefinition) -> ProviderMessage:
+    def _with_definition(self, message: ProviderMessage, tool: QueryForgeToolDefinition) -> ProviderMessage:
         body = json.loads(message.content)
-        body["tool_definition"] = {"description": tool.description, "input_schema": tool.input_schema}
+        # 안전망(ADR-042 결정 2): 규칙을 받지 않고 바로 불러 거부되면 그 도구의 전체 규칙을 함께 준다.
+        # 모델은 get_tool_spec 을 거의 부르지 않아 사실상 여기가 규칙이 전달되는 자리다 — brief 만 주자 같은 자리를
+        # 거듭 틀려 복구 예산을 다 썼다(재실측 2026-12-14 Q4·Q7). 실험 L2 는 여기서 전체 규칙을 줬다
+        rules = self._tool_guide.rules(tool.name, "full")
+        if rules:
+            body["usage_rules"] = rules
+        body["tool_definition"] = {"description": tool.description.replace(_QF_GUIDE_POINTER, ""), "input_schema": _slim_schema(tool.input_schema)}
         body["note"] = "요약본만 보고 부른 호출이 거부됐다. 위 전체 정의를 보고 인자를 고쳐 다시 불러라"
         return replace(message, content=json.dumps(body, ensure_ascii=False, separators=(",", ":")))
 
@@ -1644,27 +1759,48 @@ class BoundedAgent:
             # 데이터셋 계보·활성 테이블은 조회 에이전트의 상태다. 도구가 없는 모드에는 시각만 의미가 있다.
             state = {key: state[key] for key in ("now", "today", "timezone")}
         messages: list[ProviderMessage] = []
+        agent_prompt = profile.system_prompt and profile.mode != "evidence"
         if profile.system_prompt:
             kind = "evidence" if profile.mode == "evidence" else "system"
-            prompt = load_system_prompt(session.locale, kind)
-            if profile.tools == "lazy":
-                prompt = f"{prompt}\n\n{_LAZY_HINT.get(session.locale, _LAZY_HINT['ko'])}"
+            prompt = load_system_prompt(session.locale, kind) if kind == "evidence" else self._agent_prompt(session.locale, profile)
             extra = (profile.prompt_extra or {}).get(session.locale, "").strip()
             if extra:
                 # 추가 지시는 기본 지시문 파일을 고치지 않고 끝에 붙인다 — 비우면 지금과 같다
                 prompt = f"{prompt}\n\n{extra}"
             messages.append(ProviderMessage("system", prompt))
-        if profile.session_context:
-            messages.append(ProviderMessage("system", f"DataLens session context: {json.dumps(state, ensure_ascii=False)}"))
+        session_line = f"DataLens session context: {json.dumps(state, ensure_ascii=False)}"
+        if profile.session_context and not agent_prompt:
+            messages.append(ProviderMessage("system", session_line))
         if hints:
-            messages.append(ProviderMessage("system", f"DataLens memory:\n{hints}"))
+            rule = memory_guide(session.locale) if agent_prompt else ""
+            messages.append(ProviderMessage("system", f"{rule}\n\nDataLens memory:\n{hints}" if rule else f"DataLens memory:\n{hints}"))
         history, earlier = self._history_window(session, profile)
         digest = self._earlier_digest(session, earlier) if profile.history_chars > 0 else None
         if digest:
             messages.append(ProviderMessage("system", digest))
         messages.extend(history)
+        if profile.session_context and agent_prompt:
+            # ADR-042 결정 5: 매 요청 바뀌는 now 를 앞에 두면 프롬프트 캐시가 그 뒤 전부를 버린다 — 질문 바로 앞으로
+            messages.append(ProviderMessage("system", session_line))
         messages.append(ProviderMessage("user", message))
         return messages
+
+    def _agent_prompt(self, locale: str, profile: Profile) -> str:
+        """agent 지시문(ADR-042) = DataLens 고유 규칙 + QueryForge 도구 안내 + 업무 용어 사전.
+
+        lazy 는 도구 이름·한 줄 용도(index)만 싣고 규칙은 get_tool_spec 으로 받게 한다. guide_always=brief 면 핵심
+        도구 규칙까지. 도구 정의를 통째로 싣는 summary·full 은 전체 규칙을 함께 싣는다(정의만으로는 규칙이 없다)."""
+        guide = self._tool_guide
+        parts = [core_prompt(locale)]
+        if profile.tools == "lazy":
+            parts.append(guide.index(locale))
+            if profile.guide_always == "brief":
+                parts.append(guide.essential_brief(locale))
+        elif profile.tools in ("summary", "full"):
+            parts += [f"[{name}] {guide.rules(name, 'full')}" for name in ("schema", "query", "transform", "describe", "relationship")
+                      if guide.rules(name, "full")]
+        parts.append(guide.glossary(locale))
+        return "\n\n".join(part for part in parts if part)
 
     @staticmethod
     def _history_window(session: Session, profile: Profile) -> tuple[list[ProviderMessage], list[tuple[str, str]]]:

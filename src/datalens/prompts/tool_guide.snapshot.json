@@ -1,0 +1,42 @@
+{
+ "guide_version": "140a140d1a56ba63",
+ "tools": {
+  "schema": {
+   "summary": "Find tables and columns, and the time range that actually holds rows (no MySQL query).",
+   "brief": "Before querying a table, call describe_table and use partitioned, partition.keys and partition.data_range as given; never guess the partition column. If you know a column but not its table, use search_columns with name_pattern instead of describing tables one by one. Narrow list_tables with name_pattern.",
+   "essential": true,
+   "full": "Before querying a table, call describe_table and use partitioned, partition.keys and partition.data_range as given; never guess the partition column. If you know a column but not its table, use search_columns with name_pattern instead of describing tables one by one. Narrow list_tables with name_pattern.\npartition.data_range (or upper_bound) is the whole range that can be queried; a requested period outside it has no data. row_count_estimate is an estimate; count exactly with query. refresh_catalog forces a catalog refresh and is rate-limited; the catalog is already checked on every call."
+  },
+  "query": {
+   "summary": "Run a validated read-only MySQL query on one table and publish a Dataset.",
+   "brief": "partition_scope is always required: {\"kind\":\"time_range\",\"column\":<partition.keys[0]>,\"from\":..,\"to\":..} for a partitioned table (set both from and to; to is inclusive), {\"kind\":\"not_partitioned\"} otherwise. select holds column names only. Totals, maxima and counts go in aggregations ({\"function\":\"sum\",\"column\":\"X\",\"alias\":\"T\"}), never by adding preview rows. Top N: group_by + aggregation, order_by that alias desc, limit N. A time window \"A~B\" includes both ends: partition_scope from A to B (e.g. 17:00:00 to 17:10:00).",
+   "essential": true,
+   "full": "partition_scope is always required: {\"kind\":\"time_range\",\"column\":<partition.keys[0]>,\"from\":..,\"to\":..} for a partitioned table (set both from and to; to is inclusive), {\"kind\":\"not_partitioned\"} otherwise. select holds column names only. Totals, maxima and counts go in aggregations ({\"function\":\"sum\",\"column\":\"X\",\"alias\":\"T\"}), never by adding preview rows. Top N: group_by + aggregation, order_by that alias desc, limit N. A time window \"A~B\" includes both ends: partition_scope from A to B (e.g. 17:00:00 to 17:10:00).\nDo not exceed partition.max_range_days. Relative dates (today, yesterday, last week) are resolved by the client; a week starts on Monday; if no period is given, keep it to one day.\nConditions that narrow the target (device, cell, region) go in filters ({\"filters\":{\"all\":[{\"column\":\"MME_ID\",\"operator\":\"eq\",\"value\":\"5\"}]}}). An aggregation's where is only for side-by-side conditional totals in one query; putting a target filter there pulls in other rows and truncates the result.\nFor a single total of the target, use filters and aggregations without group_by. group_by is an array of column names; every select column must be in group_by. Per hour/day: group_by {\"column\":\"T\",\"bucket\":\"hour\",\"alias\":\"H\"} (minute/hour/day/month); do not also select the raw column. stddev and variance are aggregations; median and quantiles are describe/transform only.\nSeveral values of one column: one condition with operator in, not several eq joined by AND. To compare another day or hour, run the same query again with only partition_scope changed. A ratio is SUM(a)/SUM(b) of totals.\nIf the requested period does not overlap data_range, query the held range instead and say which range the answer uses. A time_range query with 0 rows carries EMPTY_TIME_RANGE: available is the range that holds data and nearest_nonempty the closest non-empty range; re-query with it instead of asking. Ask the user for a period only when neither is given. On PARTITION_SCOPE_TOO_WIDE or outside_loaded_partition_range, narrow to just before details.upper_bound and retry.\npreview is a sample: \"showing N of M rows\" in notice means M rows exist and you see N; never infer rows that are not shown. RESULT_TRUNCATED means the result hit a limit: do not answer totals or trends from it; narrow filters or aggregate and query again, or say that it was truncated. next_page means rows remain; call transform with its arguments to read them.\nOn ok:false read error.code and error.hint and fix the arguments; never repeat the same arguments, except RESOURCE_LIMIT_EXCEEDED (server busy): retry once unchanged."
+  },
+  "transform": {
+   "summary": "Apply a validated Polars pipeline (filter, join, derive, page) to an existing Dataset without querying MySQL.",
+   "brief": "Reuse an existing dataset_id instead of running the same query again; never invent a dataset_id. To combine two Datasets use op join with keys of the same name (rename first). To read remaining rows, copy next_page arguments.",
+   "essential": false,
+   "full": "Reuse an existing dataset_id instead of running the same query again; never invent a dataset_id. To combine two Datasets use op join with keys of the same name (rename first). To read remaining rows, copy next_page arguments.\nfirst/last follow row order, so sort before aggregate. divide, rate and pct_change return Float64. time_bucket(column, \"day\") in derive truncates a datetime."
+  },
+  "describe": {
+   "summary": "Statistics (count, min/max, mean, median, quantiles, top values) of an existing Dataset.",
+   "brief": "Pass the dataset_id of a Dataset from this session; level basic, standard or full; optional columns narrows it.",
+   "essential": false,
+   "full": "Pass the dataset_id of a Dataset from this session; level basic, standard or full; optional columns narrows it.\nfull is downgraded to standard above 500k rows."
+  },
+  "relationship": {
+   "summary": "Find catalog relationships and join paths between tables.",
+   "brief": "Give from_table and optionally to_table and max_depth; the result lists paths, not data.",
+   "essential": false,
+   "full": "Give from_table and optionally to_table and max_depth; the result lists paths, not data.\nUse it to choose join keys before transform join; it does not run a query."
+  },
+  "guide": {
+   "summary": "Usage rules for these tools at index, brief or full level, plus the data glossary.",
+   "brief": "Call guide with level full and tools [name] before using a tool whose rules you do not have.",
+   "essential": false,
+   "full": "Call guide with level full and tools [name] before using a tool whose rules you do not have.\ninclude [\"glossary\"] with locale returns business terms mapped to tables, columns and formulas."
+  }
+ },
+ "glossary": {}
+}

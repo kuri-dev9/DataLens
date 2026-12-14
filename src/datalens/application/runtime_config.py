@@ -71,6 +71,10 @@ _CONTEXT_DEFAULTS: dict[Mode, dict[str, Any]] = {
         # (실측: 지금 방식 3턴 8,349토큰 → 질문만 10턴 7,555토큰). 예산 밖 앞 턴은 줄 요약으로 실린다
         "history_items": HISTORY_STORE_LIMIT,
         "history_chars": 8000,
+        # ADR-042: 매 요청 싣는 QueryForge 안내 단계. index = 도구 이름·한 줄 용도만(규칙은 get_tool_spec 으로),
+        # brief = 핵심 도구(schema·query)의 꼭 지킬 규칙까지(약 1.1천 자). 모델이 get_tool_spec 을 거의 부르지 않아
+        # 첫 query 를 규칙 없이 썼다 — 상위 N 을 order_by·limit 없이 미리보기에서 골랐다(재실측 2026-12-14 Q5) → brief
+        "guide_always": "brief",
     },
     "evidence": {
         # 이 모드의 시스템 프롬프트는 QueryForge 지침이 아니라 prompts/<locale>/evidence.txt 다.
@@ -85,8 +89,12 @@ _CONTEXT_DEFAULTS: dict[Mode, dict[str, Any]] = {
         "history_items": 6,
         # 0 = 글자 예산 없음(지금처럼 개수만). 증거팩 원문이 이력에 그대로 있어야 한다(ADR-041 결정 4)
         "history_chars": 0,
+        # 도구가 없는 모드라 쓰이지 않는다
+        "guide_always": "index",
     },
 }
+
+GUIDE_ALWAYS_LEVELS = ("index", "brief")
 
 # 화면에서 바꿀 수 있는 파라미터 → Settings 필드. 범위는 Settings 의 Field 제약과 맞춘다.
 _PARAM_FIELDS: dict[str, str] = {
@@ -144,6 +152,8 @@ class Profile:
     params: dict[str, Any]
     # 이력 글자 예산(ADR-041). 0 이면 예산 없이 history_items 만 본다
     history_chars: int = 0
+    # 매 요청 싣는 QueryForge 안내 단계(ADR-042) — index | brief
+    guide_always: str = "index"
     # 시스템 지시문 끝에 붙는 추가 지시 — 언어별(ko·ja)(2026-11-10 프롬프트 실험). 비면 지금 동작과 같다
     prompt_extra: dict[str, str] = field(default_factory=dict)
 
@@ -158,6 +168,7 @@ class Profile:
                 "tools": self.tools,
                 "history_items": self.history_items,
                 "history_chars": self.history_chars,
+                "guide_always": self.guide_always,
             },
             "params": dict(self.params),
         }
@@ -363,6 +374,10 @@ class RuntimeConfig:
         if key == "history_items":
             if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= HISTORY_STORE_LIMIT:
                 raise RuntimeConfigError(f"history_items must be an integer 0..{HISTORY_STORE_LIMIT}")
+            return value
+        if key == "guide_always":
+            if value not in GUIDE_ALWAYS_LEVELS:
+                raise RuntimeConfigError("guide_always must be index | brief")
             return value
         if key == "history_chars":
             if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= HISTORY_CHARS_LIMIT:

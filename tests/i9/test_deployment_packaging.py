@@ -48,7 +48,7 @@ def test_runtime_lock_is_exactly_pinned() -> None:
 
 def test_locale_prompts_are_declared_as_wheel_artifacts() -> None:
     source = (ROOT / "pyproject.toml").read_text()
-    assert 'artifacts = ["src/datalens/prompts/**/*.txt"]' in source
+    assert 'artifacts = ["src/datalens/prompts/**/*.txt", "src/datalens/prompts/*.json"]' in source
     assert (ROOT / "src/datalens/prompts/ko/system.txt").is_file()
     assert (ROOT / "src/datalens/prompts/ja/system.txt").is_file()
 

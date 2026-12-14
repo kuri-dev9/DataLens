@@ -17,6 +17,7 @@ from datalens.infrastructure.ollama import OllamaProvider
 from datalens.infrastructure.embeddings import HttpEmbedder
 from datalens.infrastructure.sqlite_memory import SqliteMemoryStore
 from datalens.infrastructure.queryforge_mcp import McpQueryForgeClient
+from datalens.infrastructure.tool_guide import QueryForgeToolGuide
 from datalens.infrastructure.session_cleanup import QueryForgeSessionCleanup
 from datalens.infrastructure.session_store import InMemorySessionStore
 from datalens.observability import configure_logging
@@ -68,6 +69,13 @@ def create_app():
         runtime=runtime,
         structured_retry_min_eval=settings.agent_structured_retry_min_eval,
         conversations=conversations,
+        tool_guide=QueryForgeToolGuide(
+            settings.queryforge_data_url(),
+            settings.queryforge_api_key.get_secret_value(),
+            cache_path=settings.tool_guide_cache_path or None,
+            refresh_seconds=settings.tool_guide_refresh_seconds,
+            timeout_seconds=settings.queryforge_timeout_seconds,
+        ),
     )
     memory = None
     if settings.memory_enabled:

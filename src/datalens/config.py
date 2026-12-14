@@ -74,6 +74,10 @@ class Settings(BaseSettings):
     agent_trace_keep: int = Field(200, ge=0, le=2000)
     memory_enabled: bool = True
     memory_path: str = "/var/lib/datalens/memory.sqlite3"
+    # QueryForge 도구 사용 안내(ADR-042) — 마지막으로 받은 안내를 남겨 QueryForge 가 꺼져 있어도 같은 안내로 답한다
+    tool_guide_cache_path: str = "/var/lib/datalens/tool_guide.json"
+    # 이 간격보다 오래된 안내는 다음 요청 때 다시 받는다(guide_version 이 같으면 파일은 그대로)
+    tool_guide_refresh_seconds: float = Field(300.0, gt=0)
     embedding_model: str = Field("bge-m3", min_length=1, max_length=128)
     # 비워두면 LLM과 같은 Ollama를 쓴다. CPU 전용 인스턴스를 따로 띄웠다면 그 주소를 넣는다.
     embedding_base_url: AnyHttpUrl | None = None

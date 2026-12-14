@@ -25,7 +25,7 @@ datalens = "datalens.main:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/datalens"]
-artifacts = ["src/datalens/prompts/**/*.txt"]
+artifacts = ["src/datalens/prompts/**/*.txt", "src/datalens/prompts/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

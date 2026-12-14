@@ -2243,6 +2243,130 @@ HIS-AC-5  lab 재실측: 10턴 뒤 앞 턴 질문 ja 3·ko 2 정답, 프롬프�
 
 ---
 
+## ADR-042 — agent 프롬프트 다이어트: 필요한 것만 싣고 나머지는 요청하게 + 데이터 용어 사전
+
+**상태**: `ACCEPTED` (2026-12-14 승인·구현 — lab 실측 56회, QF ADR-035 와 함께)
+
+### 맥락
+
+사용자 목표(2026-12-14): DataLens 는 데이터와 결과를 다 주고 LLM 은 **판단만** 한다. 「모른다·알 수 없다·확인할 수
+없다」 없이, 여러 데이터를 조합해 명확한 결론을 내야 한다. 또 프롬프트가 크면 느리다 — gemma4 는 프롬프트 캐시가
+부분 재사용되지 않아(12-14 실측) **단계마다 프롬프트 전체를 다시 읽는다**(이 Mac 의 12b 약 200토큰/초).
+
+실측(gemma4:12b, 정답을 QueryForge 로 직접 확정한 DB 질문 7종 × 2회 · ko/ja · graphio 화면 포장 1종 포함):
+
+| 배치 | 내용 | 건수 정답 | 회피 답 | 평균 시간 | 프롬프트(마지막 단계) |
+|---|---|---|---|---|---|
+| L0 지금 | QueryForge 사용 설명 전체(4,619자) | **4/14** | 1 | 84초 | 7~15K 토큰 |
+| L1 | 사용 설명을 `get_tool_spec` 응답으로 옮김(핵심 737자) | 3/14 · 도구 한도 초과 3 | 2 | 116초 | — |
+| L1G | L1 + 데이터 용어 사전(약 800자) | 10/14 | **0** | 130초 | 11.6~14.5K |
+| **L2** | L1G + 도구 정의를 목록에 펼치지 않음 · 앞 단계 schema 결과 요약 · 바뀌는 세션 정보는 맨 뒤 | **11/14** | **0** | **90초** | **6.7~7.6K** |
+
+실패 원인(단계 기록):
+- **업무 용어를 모른다**(L0·L1 의 주원인): 「호 시도」를 핸드오버(HO)로 알고 `PM_COR_HO_PAIR_CP_1M` 을, 「切断」을
+  DISCONNECT·OPR_STATUS 로 찾았다 — 표를 9번 뒤지다 되묻거나, 틀린 수를 단정했다(「0件です」).
+- **사용 설명만 빼면** 조회 규칙을 몰라 단계가 늘고 도구 한도(12회)에 3번 걸렸다 → 용어 사전이 그 자리를 메운다.
+- 펼쳐진 query 정의(약 1.25만 자)와 앞 단계 describe_table 결과(70개 컬럼·설명, 약 1.2만 자)가 **이후 모든 단계에서
+  다시 읽혔다**(기록상 한 턴 5만 자). L2 는 이 둘을 걷어 프롬프트를 절반으로 줄였고 정답률도 올랐다(Q5·Q6 는 L2 만 맞힘).
+- 남은 오차: 성공률을 손으로 나눠 98.8~98.93%(정답 98.98·99.05·99.09%). 범위 「17:09〜17:10」을 끝 미포함으로 읽은
+  답 1건(475,921 = 17:09 한 분).
+
+### 결정
+
+agent 모드 지시문·도구 맥락을 L2 로 바꾼다. **언제·얼마나 실을지는 DataLens 가, 내용의 정본은 QueryForge 가** 갖는다.
+
+**역할 분담**
+
+| 무엇 | 정본 | DataLens 가 하는 일 |
+|---|---|---|
+| 도구 사용 규칙 | QueryForge `guide`(QF ADR-035, level index·brief·full) | 받아서 시점에 맞게 싣는다 |
+| 업무 용어 사전 | QueryForge Domain Pack `glossary`(설명 오버레이 YAML) | locale 표기로 받아 매 요청에 싣는다 |
+| DataLens 고유 규칙(답변 방식·근거 없는 서술 금지·기억 활용) | DataLens `prompts/` | 그대로 |
+| 시점·분량 정책 | DataLens 런타임 설정 | 아래 1~5 |
+
+**공통 모듈** `datalens/infrastructure/tool_guide.py`(포트 `ToolGuidePort`):
+- 기동 시 `GET /guide` 로 index·brief·full 과 glossary(ko·ja)를 받아 캐시한다. `guide_version` 이 바뀔 때만 다시 받는다
+  (QueryForge 의 `schema` 응답 또는 주기 확인).
+- QueryForge 가 응답하지 않으면 마지막 캐시, 그것도 없으면 이미지에 묶인 스냅샷으로 동작한다(답을 막지 않는다).
+- agent·lab·설정 화면이 같은 모듈을 쓴다. 이 모듈 밖에서 QueryForge 규칙 문구를 들고 있지 않는다
+  (`prompts/*/system.txt` 의 파티션·기간·인자·결과 읽기 절을 지운다).
+
+**싣는 시점(DataLens 정책, 런타임 설정으로 조절)**
+
+1. 매 요청: DataLens 핵심 지시문 + `guide(index, all)` + glossary. 기본값. 26b 처럼 여유가 있으면 `brief, essential` 까지
+   늘릴 수 있게 설정 `guide_level_always`(index|brief)를 둔다.
+2. 모델이 `get_tool_spec(name)` 을 부르면 `guide(full, [name])` 을 돌려준다. 모델이 규칙을 받지 않고 도구를 바로 불러
+   인자 오류가 나면 그 도구의 `brief` 를 오류 응답에 붙인다(안전망).
+3. 받은 정의는 **도구 목록에 펼쳐 두지 않는다**(그 턴 대화에만 남는다). 정의의 깊은 설명·제목은 뺀다.
+4. 앞 단계의 schema 결과는 다음 단계부터 **요약본**(컬럼 이름:타입, 파티션 키·보유 구간)으로 싣고 "더 필요하면 다시 요청"
+   을 붙인다. 마지막 도구 결과와 query 결과(수치)는 그대로다.
+5. 매 요청 바뀌는 세션 정보(now·today·datasets)는 **질문 바로 앞**으로 옮긴다 — 캐시가 되는 서버에서 앞부분이 재사용되게.
+
+**구현(2026-12-14)**
+- `ports/tool_guide.py`(`ToolGuidePort`) · `infrastructure/tool_guide.py`(`QueryForgeToolGuide`): `GET /guide` 를 brief+glossary(ko·ja)
+  와 full 로 받아 합친다. `tool_guide_refresh_seconds`(300) 마다 다시 받고, 실패하면 그 간격 동안 다시 두드리지 않는다.
+  받은 안내는 `tool_guide_cache_path`(`/var/lib/datalens/tool_guide.json`, 볼륨)에 남기고, 그것도 없으면
+  `prompts/tool_guide.snapshot.json`(도구 안내만, 용어 사전 없음)으로 동작한다.
+- `prompts/<locale>/system.txt` 는 DataLens 고유 규칙만 남겼다(ko 5.8KB → 2.8KB): 답변 방식 · 근거 없는 서술 금지 ·
+  **[결론]**(새로 — 결론 단정, 「확인할 수 없다」는 조건을 바꿔도 0행일 때만) · 기간 해석(상대 날짜) · 데이터셋 재사용(세션 목록) ·
+  기억 활용(회상 힌트와 함께만 실림) · 오류 처리. 파티션 · 데이터가 없을 때 · 스키마 탐색 · query 인자 · 결과 읽기는 QF guide 로 갔다.
+- 런타임 설정 `guide_always`(agent 기본 index | brief). summary·full 도구 단계는 전체 규칙을 함께 싣는다.
+- lazy 도구 목록 설명은 guide summary, get_tool_spec 응답은 `usage_rules`(full) + 깊은 설명을 뺀 입력 스키마. 거부된 호출에는 brief.
+- 용어 사전 정본: QueryForge `config/descriptions.yaml`(예시 `descriptions.yaml.example`, compose `QUERYFORGE_DESCRIPTIONS_FILE`).
+- 실험 시제품의 `prompts/*/glossary.txt` 는 쓰지 않는다 — 조회 규칙 줄은 QF guide query 규칙으로, 결론 줄은 DataLens [결론] 으로 나눴다.
+
+**재실측(DIET-AC-5, 2026-12-14, gemma4:12b, 7종×2)**
+
+| 회차 | 건수 정답 | 회피 | 평균 | 비고 |
+|---|---|---|---|---|
+| D1 구현 그대로 | 2/4 에서 중단 | 0 | — | lazy 설명에서 예시가 빠져 `list_tables`+`table_pattern`(무시됨)을 10번 되풀이 → 시간 초과·도구 한도 |
+| D2 수정 후 | **9/14** | **0** | 114초 | Q1·Q2·Q3·Q6 ✓✓ · Q4 ✓✗(도구 한도) · Q5 ✗✗(상위 eNB 다른 값 — 정답 142904·989222·188973 재확인) · Q7 ✗✗(한도 1 · 17:09 한 분) |
+
+D1 → D2 수정: QF `list_tables` 가 `table_pattern` 도 표 이름 필터로 받는다 · QF schema 설명 첫 줄에 인자 예시 · DataLens lazy
+설명 = guide summary + QF 예시 첫 줄 · 용어 사전 머리말에 「여기 있는 표는 찾지 말고 describe_table → query」.
+D2 판정: 미달. 단계 기록으로 원인을 찾았다 — 모델은 14회 모두 `get_tool_spec` 을 **한 번도 부르지 않았다**. 규칙 없이
+SQL 버릇으로 인자를 쓰다(`"SUM(X) as y"` · 대문자 `SUM` · `{열: between}` 필터·파티션) 거부되고, 고치다 복구 예산(5)을 다 쓰거나
+(Q4·Q7), 바로 된 조회도 `order_by`·`limit` 없이 1000행+ 를 받아 미리보기 100행에서 「상위 3」을 골랐다(Q5).
+
+D2 → D3 수정: ① `query_args.normalize` — SQL 버릇 모양을 뜻 그대로 QuerySpec 으로(위 넷 + 같은 열 eq 여러 개 AND → in)
+② 거부된 호출에 붙는 규칙을 brief → **full** ③ QF guide query brief 에 「Top N = group_by + order_by alias desc + limit N」·
+「"A~B" 는 양 끝 포함」 ④ `guide_always` 기본값 index → **brief**(schema·query 핵심 규칙 약 1.1천 자를 매 요청).
+
+| 회차 | 건수 정답 | 회피 | 평균 | 프롬프트 |
+|---|---|---|---|---|
+| D3 | 10/14 (Q7 정답표 정정 시 **12/14**) | **0** | **56초** | 3.7~9.5K |
+
+- Q7 정답표 정정: graphio 화면 맥락이 「조회 범위: 시각 창 17:09:00 ~ 17:09:00(끝 포함) · 해소 17:10:00 은 그 분의 끝」으로
+  정한다 → 정답은 17:09 한 분(475,921 / 471,557). 처음 정답표(두 분 952,337)가 틀렸다.
+- 성공률 손계산이 계속 틀렸다(471,557 ÷ 475,921 → 98.8%, 실제 99.08% · Q1 98.95%(98.98) · Q2 98.9%(99.05)).
+
+D3 → D4 수정: ⑤ 한 행 집계(그룹 없음)의 sum·count 2~4개면 DataLens 가 비율을 계산해 결과에 `ratios` 로 싣는다
+(`"S / A": "99.08%"`, 근거 수집 앞 — 답에 써도 되는 수치) ⑥ group_by 의 `DATE_FORMAT(T,'%…%H')`·`HOUR(T)`·`DATE(T)` → 시간 버킷
+⑦ DataLens [기간 해석] 에 「17時台 = 17:00:00〜17:59:59, 화면이 시각 창을 정하면 그 창 그대로」(Q4 가 17時台 끝을 17:00:00 으로 잡아 13,664).
+D4 부터 채점은 성공률(소수 둘째 자리)까지 맞아야 정답이다.
+
+### 열린 항목(이 ADR 범위 밖)
+
+- 비율 계산 오차: QueryForge 집계에 나눗셈이 없다. 계산 도구 또는 DataLens 후처리 검산 — 별도 계측.
+- 되묻기 안내문(`_UNBACKED_RETRY`)이 「조회 못 한 값은 『確認できなかった』라고 써라」로 회피를 부추긴다 — 문구 개정 별도.
+- 같은 컬럼 eq 여러 개(AND) → in 자동 교정(Q7 L0 의 0행 원인) — `query_args.normalize` 후보.
+- 기억(recipes)·용어집 기능은 로컬에서 꺼져 있다(bge-m3 미설치). 운영 설정 확인 필요.
+- 26b·운영 서버(VPN)에서 같은 측정과 프롬프트 캐시 동작 확인.
+- `PM_HIST_*` 표 설명이 글자 깨짐(UTF-8 이중 인코딩)으로 모델에 간다 — QueryForge/DB 주석 쪽.
+
+### 인수 기준
+
+```
+DIET-AC-1  agent 시스템 지시문 = DataLens 핵심 + guide index + glossary(ko·ja), QueryForge 규칙 문구는 tool_guide 모듈 밖에 없다
+DIET-AC-1b QueryForge 가 꺼져 있어도 캐시/스냅샷으로 답한다 · guide_version 이 같으면 다시 받지 않는다
+DIET-AC-2  get_tool_spec 뒤에도 도구 목록은 요약본 그대로 · 응답 정의에 깊은 description/title 없음
+DIET-AC-3  마지막이 아닌 schema 도구 결과는 요약본으로 실린다(query 결과·마지막 결과는 원문)
+DIET-AC-4  session context 는 마지막 user 메시지 바로 앞
+DIET-AC-5  lab 재실측(7종×2): 건수 정답 ≥ 12/14, 회피 답 0, 평균 시간 L0 이하
+```
+
+---
+
 ## 현재 재검토 항목
 
 | 항목 | 상태 |
@@ -2260,6 +2384,7 @@ HIS-AC-5  lab 재실측: 10턴 뒤 앞 턴 질문 ja 3·ko 2 정답, 프롬프�
 
 | 버전 | 일자 | 내용 |
 |---|---|---|
+| 0.21 | 2026-12-14 | ADR-042 — agent 프롬프트 다이어트: QueryForge guide(QF ADR-035) 를 받아 싣는 `tool_guide` 모듈 · system.txt 는 DataLens 고유 규칙만 · 용어 사전은 QF Domain Pack · 펼친 정의 비유지 · 앞 단계 schema 결과 요약 · session context 맨 뒤 · 설정 `guide_always` |
 | 0.20 | 2026-12-14 | ADR-040 — 여는 표지가 떨어진 생각 블록(`thought\n<channel|>`) 거르기(strip·스트림, 남는 본문이 없으면 빈 출력 경로). ADR-041 — agent 이력: 지난 질문만 · `history_chars` 글자 예산(기본 8,000) · 창 밖 앞 턴 줄 요약(대화 저장소) · `HISTORY_STORE_LIMIT` 24→40 · `POST …/messages` 의 `display_question`. `question_of` 를 `application/question.py` 로 옮김 |
 | 0.19 | 2026-12-14 | ADR-038 리뷰 반영 — ① DELETE 가 QueryForge 반납을 기다리는 사이 끝난 턴이 대화 행을 다시 만들던 경합 차단(삭제 id 기록) ② 되살리기를 질문 경로로 한정(`require` 는 되살리지 않음 — dataset·미리보기 GET 이 `metadata.resumed` 를 삼키던 문제) ③ 되살림 안내는 되살린 그 턴에만 ④ id 중복 조회 실패가 세션 생성을 막지 않음. 남은 한계: 늦게 온 graphio 판정이 같은 세션의 다음 evidence 턴 답을 덮을 수 있다(판정 본문에 턴 식별자 없음 — 기존 evidence_turns 와 같은 방식) |
 | 0.18 | 2026-12-14 | ADR-039 승인·구현 — 답변 형식 기본값 2~10문장 질문 맞춤·첫 문장 직답·ko 합쇼체/ja ビジネス日本語 지침(`guide`), ja 요청은 구역을 일본어로, 옛 기본값 스냅샷 자동 승격. lab 실측 근거 수록 |
