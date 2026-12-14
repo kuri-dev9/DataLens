@@ -76,7 +76,11 @@ def shape_hint(error_paths: list[str]) -> str | None:
     return " || ".join(_SHAPES[key] for key in keys)
 
 
-def normalize(arguments: Any, partition_keys: dict[str, list[str]] | None = None) -> tuple[Any, list[str]]:
+def normalize(
+    arguments: Any,
+    partition_keys: dict[str, list[str]] | None = None,
+    table_columns: dict[str, set[str]] | None = None,
+) -> tuple[Any, list[str]]:
     """뜻이 바뀌지 않는 모양 고침만 한다. (고친 인자, 고친 내역) — 고칠 것이 없으면 내역이 빈다.
 
     ``partition_keys`` — 이번 턴에 `schema` 로 본 표의 파티션 키(표 → 키 목록). 있으면 아래 두 가지도 고친다.
@@ -98,6 +102,7 @@ def normalize(arguments: Any, partition_keys: dict[str, list[str]] | None = None
         notes.append(f"partition_scope/column: 빠짐 → 표 {table} 의 파티션 키 {keys[0]}")
 
     _fix_sql_shapes(fixed, notes)
+    _fix_bucket_alias(fixed, keys, (table_columns or {}).get(str(table)) if table else None, notes)
 
     # 시간 아닌 열로 묶은 집계에 order_by 가 없으면 첫 집계값 내림차순 (로컬 12b D5 Q5 — 정렬 없는 1000+ 행의 앞
     # 20행에서 상위 3 을 골랐다). 행 집합은 같고 순서만 정해진다. 파티션 키(시간 열)로 묶은 추이는 건드리지 않는다
@@ -294,6 +299,51 @@ def _fix_sql_shapes(fixed: dict[str, Any], notes: list[str]) -> None:
             filters["all"] = [c for index, c in enumerate(filters["all"]) if index not in indexes[1:]]
             filters["all"][indexes[0]] = merged
             notes.append(f"filters: {column} eq 여러 개(AND, 늘 0행) → in {values}")
+
+
+_BUCKET_WORD = re.compile(r"(minute|hour|day|month)", re.I)
+
+
+def _fix_bucket_alias(fixed: dict[str, Any], keys: list[str] | None, columns: set[str] | None, notes: list[str]) -> None:
+    """시간 버킷을 열처럼 쓴 모양 → group_by 버킷 (서버 배포본 실측 2026-12-14 Q4 — UNKNOWN_COLUMN 5회로 끝남).
+
+    · select 항목에 bucket 이 붙음 {"column":T,"bucket":"hour","alias":A} → group_by 로 옮긴다(select 는 bucket 을 못 받는다)
+    · group_by 의 문자열이 표에 없는 이름이고 hour/day/minute/month 를 담음("hour_bucket"·"hour_of_day") → 표의 시간
+      파티션 키를 그 단위로 묶는다. 이번 턴에 describe_table 로 열 목록을 봤고 파티션 키가 하나일 때만 — 진짜 열이면 둔다
+    """
+    select = fixed.get("select")
+    if isinstance(select, list):
+        moved = [item for item in select if isinstance(item, dict) and item.get("bucket") and item.get("column")]
+        if moved:
+            group_by = fixed.get("group_by") if isinstance(fixed.get("group_by"), list) else []
+            for item in moved:
+                bucket = {"column": item["column"], "bucket": str(item["bucket"]).lower(),
+                          "alias": item.get("alias") or f"{item['column']}_{str(item['bucket']).lower()}"}
+                group_by = [g for g in group_by if g != bucket["alias"]]
+                if bucket not in group_by:
+                    group_by.append(bucket)
+                notes.append(f"select: bucket 항목 {item} → group_by 버킷")
+            fixed["group_by"] = group_by
+            kept = [item for item in select if item not in moved]
+            if kept:
+                fixed["select"] = kept
+            else:
+                fixed.pop("select")
+    group_by = fixed.get("group_by")
+    if not (isinstance(group_by, list) and isinstance(keys, list) and len(keys) == 1 and columns):
+        return
+    for index, item in enumerate(group_by):
+        if not isinstance(item, str) or item in columns:
+            continue
+        match = _BUCKET_WORD.search(item)
+        if match:
+            group_by[index] = {"column": keys[0], "bucket": match.group(1).lower(), "alias": item}
+            notes.append(f"group_by/{index}: {item!r} 는 표에 없는 이름 → {keys[0]} 의 {match.group(1).lower()} 버킷")
+            if isinstance(fixed.get("select"), list):
+                fixed["select"] = [c for c in fixed["select"]
+                                   if not (c == item or (isinstance(c, dict) and c.get("column") in (item, keys[0])))] or None
+                if fixed["select"] is None:
+                    fixed.pop("select")
 
 
 _DATE_FORMAT = re.compile(r"^\s*date_format\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*['\"]([^'\"]+)['\"]\s*\)\s*$", re.I)

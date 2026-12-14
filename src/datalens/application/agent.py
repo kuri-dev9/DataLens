@@ -838,6 +838,7 @@ class BoundedAgent:
         pending_structured = False
         query_calls = 0
         partition_keys: dict[str, list[str]] = {}
+        table_columns: dict[str, set[str]] = {}
 
         try:
             while True:
@@ -1073,7 +1074,7 @@ class BoundedAgent:
                     fixes: list[str] = []
                     if call.name == "query":
                         # 뜻이 같은 모양 고침만 한다(query_args 머리말). 고친 인자가 검증·호출·계보에 쓰인다.
-                        arguments, fixes = query_args.normalize(arguments, partition_keys)
+                        arguments, fixes = query_args.normalize(arguments, partition_keys, table_columns)
                         if fixes:
                             step["normalized"] = list(fixes)
                             LOG.info(
@@ -1234,6 +1235,10 @@ class BoundedAgent:
                         pkeys = bounded["partition"].get("keys")
                         if isinstance(pkeys, list):
                             partition_keys[str(bounded["table"])] = [str(k) for k in pkeys]
+                    if call.name == "schema" and bounded.get("table") and isinstance(bounded.get("columns"), list):
+                        names = {str(c["name"]) for c in bounded["columns"] if isinstance(c, dict) and c.get("name")}
+                        if names:
+                            table_columns[str(bounded["table"])] = names
                     if call.name == "query":
                         query_calls += 1
                         active_table = tool_arguments.get("source", {}).get("table", active_table)

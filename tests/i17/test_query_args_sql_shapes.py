@@ -105,3 +105,29 @@ def test_d5_grouped_by_non_time_column_gets_desc_order_but_time_trend_is_untouch
     assert fixed["order_by"] == [{"column": "TOTAL_FAIL_SUBS", "direction": "desc"}]
     trend, _ = normalize({**base, "group_by": ["EVENT_TIME"]}, keys)
     assert "order_by" not in trend
+
+
+def test_server_q4_bucket_name_used_as_group_by_column() -> None:
+    """서버 배포본 실측(2026-12-14) Q4 — group_by 에 "hour_bucket"·"hour_of_day" 를 열처럼 넣어 UNKNOWN_COLUMN 5회."""
+    keys = {"PM_COR_LTE_CALL_1M": ["EVENT_TIME"]}
+    cols = {"PM_COR_LTE_CALL_1M": {"EVENT_TIME", "FAIL_SUBS", "ENB_ID", "HO_CNT"}}
+    base = {"aggregations": [{"alias": "s", "column": "FAIL_SUBS", "function": "sum"}],
+            "source": {"table": "PM_COR_LTE_CALL_1M"}}
+    for name in ("hour_bucket", "hour_of_day"):
+        fixed, notes = normalize({**base, "group_by": [name], "select": [name]}, keys, cols)
+        assert fixed["group_by"] == [{"column": "EVENT_TIME", "bucket": "hour", "alias": name}]
+        assert "select" not in fixed and notes
+    # 진짜 열이면 두고, 열 목록을 못 봤으면 두지 않는다(추측 금지)
+    real, _ = normalize({**base, "group_by": ["ENB_ID"]}, keys, cols)
+    assert real["group_by"] == ["ENB_ID"]
+    unseen, _ = normalize({**base, "group_by": ["hour_bucket"]}, keys, None)
+    assert unseen["group_by"] == ["hour_bucket"]
+
+
+def test_server_q4_bucket_item_in_select_moves_to_group_by() -> None:
+    """서버 배포본 실측 Q4 첫 호출 — select 에 bucket 을 붙여 schema_validation_failed."""
+    fixed, _ = normalize({"aggregations": [{"alias": "s", "column": "FAIL_SUBS", "function": "sum"}],
+                          "select": [{"column": "EVENT_TIME", "bucket": "hour", "alias": "hour_bucket"}],
+                          "group_by": ["hour_bucket"], "source": {"table": "T"}})
+    assert fixed["group_by"] == [{"column": "EVENT_TIME", "bucket": "hour", "alias": "hour_bucket"}]
+    assert "select" not in fixed
