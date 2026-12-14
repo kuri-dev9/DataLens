@@ -56,6 +56,7 @@ CORS_HEADERS = "x-api-key, content-type, accept"
 # 한국어 2.15자/토큰 실측 기준 약 7.6K 토큰이며, 나머지는 시스템 프롬프트·도구 정의·
 # 스키마·preview·생성 예약(num_predict)이 쓴다. num_ctx를 올리면 같이 올려야 한다.
 MESSAGE_MAX_CHARS = 16384
+DISPLAY_QUESTION_MAX_CHARS = 2000
 
 
 class MessageHandler(Protocol):
@@ -81,6 +82,9 @@ class MessageRequest(BaseModel):
     # (`question_locale`), 그것도 못 정하면 세션 기본값이다. graphio 처럼 질문 앞에 한국어 맥락을 붙여 보내는
     # 호출자는 질문만으로 정한 값을 여기에 준다 — 메시지 전체로 세면 맥락의 한글이 이긴다
     locale: Literal["ko", "ja"] | None = None
+    # 화면에 보인 질문(ADR-041). 주면 대화 기록의 question 과 다음 턴 이력의 지난 질문으로 이 값을 쓴다.
+    # 생략하면 graphio 표지(「[質問]」 등)로 찾는다 — 표지 찾기는 규칙 문장 속 표지에 속을 수 있다(2026-12-14 graphio)
+    display_question: str | None = Field(default=None, min_length=1, max_length=DISPLAY_QUESTION_MAX_CHARS)
 
 
 class RuntimeSettingsRequest(BaseModel):
@@ -524,6 +528,8 @@ def build_app(
         turn_locale = parsed.locale or question_locale(parsed.message)
         if turn_locale and turn_locale != session.locale:
             mode_kwargs["locale"] = turn_locale
+        if parsed.display_question:
+            mode_kwargs["display_question"] = parsed.display_question
         if wants_sse(request):
             async def events() -> AsyncIterator[bytes]:
                 queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()

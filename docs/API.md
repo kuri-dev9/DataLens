@@ -101,6 +101,18 @@ GET /v1/sessions/dls_VSd3ZJGpdrbga3RZ1UZFRa2O/turns?after=0&limit=50
   바뀌고 `verdict_at`이 채워진다(verdict 응답에 갱신한 턴 `conversation_turn`이 실린다).
 - `datasets`는 표시용 참조(id·row_count)다. 재사용용이 아니다.
 - `next_after`가 `null`이 아니면 그 값을 `after`로 다시 불러 다음 쪽을 받는다.
+- `question`은 `POST …/messages` 본문의 `display_question`(선택, 1~2,000자)을 주면 그 값이다. 생략하면
+  `[質問]`·`[질문]`·`운영자 질문:` 표지 뒤 글을 찾는다 — 규칙 문장 속 표지에 속을 수 있으므로 graphio 처럼
+  질문을 포장해 보내는 호출자는 `display_question`을 함께 보내는 편이 안전하다.
+
+### 대화 이력 (ADR-041)
+
+agent 모드는 세션의 지난 대화를 이렇게 싣는다(설정 화면 `history_chars`, 기본 8,000자 · 0 이면 예전처럼 항목 수만).
+
+- 지난 user 항목은 **질문만**(`display_question` → 표지로 찾은 질문 → 원문 순). 지금 메시지는 원문 그대로다.
+- 최신부터 거꾸로 글자 예산 안에서 싣는다. 넘친 앞부분은 대화 기록에서 「번호. Q(80자) / A(120자)」 줄
+  요약 한 덩어리(최대 20줄)로 싣는다 — LLM 호출은 없다.
+- evidence 모드는 바꾸지 않았다(최근 6항목 원문 — 첫 턴 증거팩이 이력에 있어야 한다).
 
 ## Dataset 행 조회
 

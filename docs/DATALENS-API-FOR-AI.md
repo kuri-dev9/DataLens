@@ -196,6 +196,9 @@ content-type: application/json
 | 필드 | 규칙 |
 |---|---|
 | `message` | 필수. 공백 제거 후 **1자 이상 16,384자 이하**. 초과하면 400 `DL_INVALID_REQUEST` |
+| `mode` | 선택. `agent`(기본) · `evidence`(보낸 맥락만으로 답함) |
+| `locale` | 선택. `ko` · `ja` — 이 턴의 답 언어. 생략하면 질문 글자로 정한다 |
+| `display_question` | 선택. **1자 이상 2,000자 이하**. 화면에 보인 질문. 주면 대화 기록(`GET …/turns` 의 `question`)과 다음 턴 이력의 "지난 질문"으로 이 값을 쓴다. 생략하면 `[質問]`·`[질문]`·`운영자 질문:` 표지 뒤 글을 찾는다(ADR-041) |
 | 그 외 필드 | **금지**. 모르는 필드가 있으면 400 (`type: extra_forbidden`) |
 
 상한 16,384자는 뒤에 붙는 모델의 컨텍스트(`DATALENS_OLLAMA_NUM_CTX`, 기본 16,384 토큰)에서

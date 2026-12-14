@@ -29,6 +29,7 @@ from typing import Any
 
 from datalens.application import answer_style, ask_check
 from datalens.application.agent import AgentError
+from datalens.application.question import question_of
 from datalens.application.runtime_config import HISTORY_STORE_LIMIT, MODES, PROMPT_EXTRA_MAX_CHARS, RuntimeConfig
 from datalens.application.trace import blocks
 from datalens.prompts import load_system_prompt
@@ -68,9 +69,6 @@ def _question(message: str) -> str:
     return _head(message[-160:], 160)
 
 
-# graphio 가 질문 앞에 붙이는 표지(rca/llm.py) — 첫 질의·이어 묻기·일반 경로. 뒤에 붙는 「반드시 지킬 것」 꼬리는 뗀다
-_QUESTION_MARKERS = ("운영자 추가 질문:", "운영자 질문:", "[질문]", "[質問]")
-_QUESTION_TAILS = ("\n\n", "반드시 지킬 것", "必ず守ること")
 _EVENT_JSON = re.compile(r'"event":\s*\{"event_id":\s*"([^"]+)"')
 _EVENT_LINE = re.compile(r"사건 ID:\s*(EVT-[0-9a-f]+)")
 _PIECE_LINE = re.compile(r"조각 ID:\s*(IX[0-9a-f]+)")
@@ -78,20 +76,6 @@ _ANY_ID = re.compile(r"\b(EVT-[0-9a-f]{6,}|IX[0-9a-f]{14})\b")
 _CONCLUSION = re.compile(r'"conclusion":\s*\{([^{}]*)')
 _UNIT = re.compile(r'"unit":\s*"([A-Z0-9_]+)"')
 _ROOT = re.compile(r'"root_code":\s*"([A-Z0-9_]+)"')
-
-
-def question_of(message: str) -> str:
-    """실제 운영자 질문만 — graphio 의 지시·증거팩·꼬리 문구를 뗀다. 표지가 없으면(직접 질문) 원문 그대로."""
-    found = [(message.rfind(m), m) for m in _QUESTION_MARKERS]
-    at, marker = max(found)
-    if at < 0:
-        return " ".join((message or "").split())
-    tail = message[at + len(marker):].lstrip()
-    for stop in _QUESTION_TAILS:
-        cut = tail.find(stop)
-        if cut > 0:
-            tail = tail[:cut]
-    return " ".join(tail.split())
 
 
 def link_of(message: str) -> dict[str, Any]:

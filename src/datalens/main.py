@@ -67,6 +67,7 @@ def create_app():
         timezone=settings.timezone,
         runtime=runtime,
         structured_retry_min_eval=settings.agent_structured_retry_min_eval,
+        conversations=conversations,
     )
     memory = None
     if settings.memory_enabled:

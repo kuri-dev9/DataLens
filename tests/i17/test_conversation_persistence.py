@@ -22,6 +22,7 @@ from datalens.application.chat import ChatApplicationService
 from datalens.application.sessions import SessionNotFound, SessionService
 from datalens.domain.session import Session
 from datalens.infrastructure.session_store import InMemorySessionStore
+from datalens.application.runtime_config import HISTORY_STORE_LIMIT
 from datalens.infrastructure.sqlite_conversations import SqliteConversationStore
 
 HEADERS = {"x-api-key": "data-secret"}
@@ -236,8 +237,9 @@ def test_conv_ac5_resume_keeps_only_store_limit_items(settings, tmp_path) -> Non
     store.delete(session.session_id)
     assert sessions.resume_if_needed(session.session_id) is True
     resumed = sessions.require(session.session_id)
-    assert len(resumed.turn_state) == 24                           # HISTORY_STORE_LIMIT
-    assert resumed.turn_state[0]["content"] == "q18" and resumed.turn_state[-1]["content"] == "a29"
+    assert len(resumed.turn_state) == HISTORY_STORE_LIMIT           # 40(ADR-041)
+    assert resumed.turn_state[0]["content"] == "q10" and resumed.turn_state[-1]["content"] == "a29"
+    assert resumed.turn_state[0]["question"] == "q10"               # 되살린 이력에도 표시용 질문(ADR-041)
     assert conv.get(session.session_id)["turn_count"] == 30        # 저장은 상한을 넘어도 남는다
 
 

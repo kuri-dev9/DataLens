@@ -38,6 +38,7 @@ from datalens.ports.queryforge import (
 )
 from datalens.application import query_args
 from datalens.application.grounding import collect_facts, safe_measure
+from datalens.application.question import has_question_marker, question_of
 from datalens.observability import current_request_id, safe_log_value
 
 #: INFO 로그의 조회 조건 요약 상한(글자)
@@ -471,6 +472,31 @@ _HISTORY_CUT = {
 }
 
 
+#: 창 밖 앞 턴 요약(ADR-041) — 줄 수·글자 상한. 실측 V2(질문 80자·답 120자 7줄)가 전체 이력과 같은 정답률이었다
+DIGEST_MAX_LINES = 20
+DIGEST_Q_CHARS = 80
+DIGEST_A_CHARS = 120
+_DIGEST_HEAD = {
+    "ko": "[이 대화의 앞부분 — 오래된 순 요약. 번호는 이 대화에서 몇 번째 질문인지다]",
+    "ja": "[この会話の前のやり取り — 古い順の要約。番号はこの会話で何番目の質問かを表します]",
+}
+_DIGEST_SKIP = {"ko": "…(중간 {n}턴 생략)…", "ja": "…(途中 {n} 往復を省略)…"}
+
+
+def _clip(text: str, limit: int) -> str:
+    flat = " ".join((text or "").split())
+    return flat if len(flat) <= limit else flat[:limit] + "…"
+
+
+def _past_question(item: dict[str, Any]) -> str:
+    """지난 user 항목에서 실을 질문 — 호출자가 준 표시용 질문 > graphio 표지로 찾은 질문 > 원문."""
+    shown = item.get("question")
+    if isinstance(shown, str) and shown.strip():
+        return shown.strip()
+    content = item.get("content") or ""
+    return question_of(content) if has_question_marker(content) else content
+
+
 def _history_content(role: str, content: str, mode: str, locale: str) -> str:
     """이력 항목 하나를 싣는 모양 — 조회 모드의 긴 사용자 메시지만 끝부분으로 줄인다(`HISTORY_USER_MAX_CHARS`)."""
     if mode == "evidence" or role != "user" or len(content) <= HISTORY_USER_MAX_CHARS:
@@ -612,8 +638,11 @@ class BoundedAgent:
         timezone: str = "Asia/Seoul",
         runtime: RuntimeConfig | None = None,
         structured_retry_min_eval: int = 100,
+        conversations: Any = None,
     ) -> None:
         self._provider = provider
+        # 대화 저장소(ADR-038) — 이력 창 밖 앞 턴 요약의 출처(ADR-041). None 이면 실행 상태 이력만 쓴다
+        self._conversations = conversations
         # 빈 출력의 생성 토큰이 이 값 이상이면 query 호출이 깨진 것으로 보고 강제 조회(`format`)로 한 번 받는다.
         # 실측 schema 호출 29~39 · query 호출 162~172 · 빈 출력 134~164 토큰. 0 이면 끈다. **초기값이다**
         self._structured_min_eval = structured_retry_min_eval
@@ -1629,14 +1658,75 @@ class BoundedAgent:
             messages.append(ProviderMessage("system", f"DataLens session context: {json.dumps(state, ensure_ascii=False)}"))
         if hints:
             messages.append(ProviderMessage("system", f"DataLens memory:\n{hints}"))
-        history = session.turn_state[-profile.history_items:] if profile.history_items > 0 else ()
-        for item in history:
-            role = item.get("role")
-            content = item.get("content")
-            if role in {"user", "assistant"} and isinstance(content, str):
-                messages.append(ProviderMessage(role, _history_content(role, content, profile.mode, session.locale)))
+        history, earlier = self._history_window(session, profile)
+        digest = self._earlier_digest(session, earlier) if profile.history_chars > 0 else None
+        if digest:
+            messages.append(ProviderMessage("system", digest))
+        messages.extend(history)
         messages.append(ProviderMessage("user", message))
         return messages
+
+    @staticmethod
+    def _history_window(session: Session, profile: Profile) -> tuple[list[ProviderMessage], list[tuple[str, str]]]:
+        """싣는 이력과 창에서 밀린 앞 턴(질문, 답).
+
+        agent 모드(ADR-041): 지난 user 항목은 질문만 — 원문 꼬리 600자는 graphio 규칙문이었다. 최신부터 거꾸로
+        ``history_chars`` 안에서 싣고 항목 중간을 자르지 않는다. 0 이면 예전처럼 ``history_items`` 개수만 본다."""
+        items = [item for item in (session.turn_state[-profile.history_items:] if profile.history_items > 0 else ())
+                 if item.get("role") in {"user", "assistant"} and isinstance(item.get("content"), str)]
+        shaped: list[ProviderMessage] = []
+        for item in items:
+            role, content = item["role"], item["content"]
+            if profile.history_chars > 0 and role == "user":
+                content = _past_question(item)
+            shaped.append(ProviderMessage(role, _history_content(role, content, profile.mode, session.locale)))
+        if profile.history_chars <= 0:
+            return shaped, []
+        budget, start = profile.history_chars, len(shaped)
+        while start > 0 and budget - len(shaped[start - 1].content) >= 0:
+            budget -= len(shaped[start - 1].content)
+            start -= 1
+        # 답만 남고 그 질문이 잘린 꼴로 시작하지 않는다
+        while start < len(shaped) and shaped[start].role == "assistant":
+            start += 1
+        cut = shaped[:start]
+        earlier: list[tuple[str, str]] = []
+        for index, message in enumerate(cut):
+            if message.role == "user":
+                answer = cut[index + 1].content if index + 1 < len(cut) and cut[index + 1].role == "assistant" else ""
+                earlier.append((message.content, answer))
+        return shaped[start:], earlier
+
+    def _earlier_digest(self, session: Session, earlier: list[tuple[str, str]]) -> str | None:
+        """창 밖 앞 턴의 줄 요약(ADR-041 결정 3) — LLM 호출 없이 "번호. Q / A".
+
+        실행 상태 이력(``turn_state``)보다 오래된 턴은 대화 저장소에서 읽는다. 저장소가 없거나 읽지 못하면
+        실행 상태에서 밀린 턴만 싣는다."""
+        rows: list[tuple[str, str]] = []
+        stored_pairs = sum(1 for item in session.turn_state if item.get("role") == "user")
+        if self._conversations is not None:
+            try:
+                turns = self._conversations.turns(session.session_id, 0, 10_000)
+            except Exception:  # noqa: BLE001 — 요약은 덤이다. 저장소 오류가 답을 막지 않는다
+                turns = []
+            older = turns[: max(0, len(turns) - stored_pairs)]
+            rows = [(str(t.get("question") or ""), str(t.get("answer") or "")) for t in older]
+        rows += earlier
+        if not rows:
+            return None
+        head = _DIGEST_HEAD.get(session.locale, _DIGEST_HEAD["ko"])
+        numbered = [(n, q, a) for n, (q, a) in enumerate(rows, 1)]
+        if len(numbered) > DIGEST_MAX_LINES:
+            first = DIGEST_MAX_LINES // 4
+            skipped = len(numbered) - DIGEST_MAX_LINES
+            numbered = [*numbered[:first], (0, "", str(skipped)), *numbered[-(DIGEST_MAX_LINES - first):]]
+        lines = [head]
+        for n, q, a in numbered:
+            if n == 0:
+                lines.append(_DIGEST_SKIP.get(session.locale, _DIGEST_SKIP["ko"]).format(n=a))
+                continue
+            lines.append(f"{n}. Q: {_clip(q, DIGEST_Q_CHARS)} / A: {_clip(a, DIGEST_A_CHARS)}")
+        return "\n".join(lines)
 
     @staticmethod
     def _updated_session(

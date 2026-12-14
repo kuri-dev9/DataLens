@@ -7,7 +7,7 @@ from typing import Any, Awaitable, Callable, Protocol
 
 from datalens.application import answer_style
 from datalens.application.agent import QUERYFORGE_SESSION_EVENT, AgentResult
-from datalens.application.lab import question_of
+from datalens.application.question import question_of
 from datalens.application.memory import MemoryService, plan_from_events, render_hints
 from datalens.application.runtime_config import Mode, RuntimeConfig
 from datalens.application.trace import TurnLog, blocks
@@ -25,6 +25,16 @@ def _turn_session(session: Session, locale: str | None) -> tuple[str | None, Ses
     if locale not in ("ko", "ja") or locale == session.locale:
         return None, session
     return session.locale, replace(session, locale=locale)
+
+
+def _with_question(updated: Session, question: str) -> Session:
+    """방금 들어간 user 이력 항목에 표시용 질문을 단다 — 다음 턴 이력은 원문 대신 이 질문을 싣는다(ADR-041)."""
+    state = list(updated.turn_state)
+    for index in range(len(state) - 1, -1, -1):
+        if state[index].get("role") == "user":
+            state[index] = {**state[index], "question": question}
+            return replace(updated, turn_state=tuple(state))
+    return updated
 
 
 def _keep_locale(updated: Session, base: str | None) -> Session:
@@ -70,18 +80,20 @@ class ChatApplicationService:
     async def handle(
         self, session: Session, message: str, request_id: str, deadline: float, mode: Mode = "agent",
         locale: str | None = None,
+        display_question: str | None = None,
     ) -> dict:
         started = time.monotonic()
         self._active[request_id] = (started, mode)
         try:
             base, session = _turn_session(session, locale)
-            return await self._handle(session, message, request_id, deadline, mode, started, base)
+            return await self._handle(session, message, request_id, deadline, mode, started, base, display_question)
         finally:
             self._active.pop(request_id, None)
 
     async def _handle(
         self, session: Session, message: str, request_id: str, deadline: float, mode: Mode, started: float,
         base_locale: str | None = None,
+        display_question: str | None = None,
     ) -> dict:
         context = bind_request_id(request_id)
         received, style = message, None
@@ -97,8 +109,9 @@ class ChatApplicationService:
         finally:
             reset_request_id(context)
         await self._remember(session, message, recall, result, mode)
-        committed = self._sessions.commit(_keep_locale(result.updated_session, base_locale))
-        self._converse(committed, request_id, mode, session.locale, received, message, result)
+        question = display_question or question_of(received)
+        committed = self._sessions.commit(_with_question(_keep_locale(result.updated_session, base_locale), question))
+        self._converse(committed, request_id, mode, session.locale, question, message, result)
         self._record(mode, result, started, committed.session_id, message, received, style, session.locale)
         logging.getLogger("datalens.agent").info(
             "agent_turn_completed",
@@ -144,12 +157,14 @@ class ChatApplicationService:
         event_sink: Callable[[str, dict[str, Any]], Awaitable[None]],
         mode: Mode = "agent",
         locale: str | None = None,
+        display_question: str | None = None,
     ) -> dict:
         started = time.monotonic()
         self._active[request_id] = (started, mode)
         try:
             base, session = _turn_session(session, locale)
-            return await self._handle_stream(session, message, request_id, deadline, event_sink, mode, started, base)
+            return await self._handle_stream(session, message, request_id, deadline, event_sink, mode, started, base,
+                                             display_question)
         finally:
             self._active.pop(request_id, None)
 
@@ -163,6 +178,7 @@ class ChatApplicationService:
         mode: Mode,
         started: float,
         base_locale: str | None = None,
+        display_question: str | None = None,
     ) -> dict:
         context = bind_request_id(request_id)
 
@@ -187,8 +203,9 @@ class ChatApplicationService:
         finally:
             reset_request_id(context)
         await self._remember(session, message, recall, result, mode)
-        committed = self._sessions.commit(_keep_locale(result.updated_session, base_locale))
-        self._converse(committed, request_id, mode, session.locale, message, message, result)
+        question = display_question or question_of(message)
+        committed = self._sessions.commit(_with_question(_keep_locale(result.updated_session, base_locale), question))
+        self._converse(committed, request_id, mode, session.locale, question, message, result)
         self._record(mode, result, started, committed.session_id, message, locale=session.locale)
         duration_ms = int((time.monotonic() - started) * 1000)
         logging.getLogger("datalens.agent").info(
@@ -224,7 +241,7 @@ class ChatApplicationService:
         }
 
     def _converse(
-        self, session: Session, request_id: str, mode: Mode, locale: str, received: str, sent: str, result: AgentResult
+        self, session: Session, request_id: str, mode: Mode, locale: str, question: str, sent: str, result: AgentResult
     ) -> None:
         """끝난 턴을 대화 기록에 남긴다(ADR-038). 화면에는 graphio 포장이 아니라 표시용 질문을 보인다.
 
@@ -237,7 +254,7 @@ class ChatApplicationService:
             request_id=request_id,
             mode=mode,
             locale=locale,
-            question=question_of(received),
+            question=question,
             answer=result.answer,
             warnings=[str(w.get("code")) if isinstance(w, dict) else str(w) for w in result.warnings or ()],
             datasets=[{"dataset_id": d.dataset_id, "row_count": d.row_count} for d in result.datasets],

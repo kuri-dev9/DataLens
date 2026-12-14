@@ -146,8 +146,10 @@ const CONTEXT_INFO = {
                     "비슷한 질문의 조회 단계를 줄인다 — 도구가 없는 RCA 응답에서는 의미가 없다"],
   tools:           ["QueryForge 스키마·도구", "off: 싣지 않음 · lazy: 이름·한 줄 설명·최상위 인자만, 모델이 get_tool_spec 으로 전체를 받음 · summary: 중첩 설명·예시 제거 · full: 전체",
                     "full 32,058자 → summary 약 19,500자 → lazy 약 3,500자(메타 도구 포함) <b>실측 11-04</b> · lazy 는 모델이 get_tool_spec 을 한 번 더 부르는 만큼 왕복이 늘 수 있다 <em>추정</em> · off 면 조회를 못 하는 대신 입력이 그만큼 줄고 빨라진다 — graphio 질의 110초→29초·8,161→6,131토큰 <b>실측 11-04</b>"],
-  history_items:   ["이전 문답 항목 수", "user·assistant 각각 1항목. 6 = 3턴",
+  history_items:   ["이전 문답 항목 수(상한)", "user·assistant 각각 1항목. 6 = 3턴. 글자 예산이 켜져 있으면 그 안에서 다시 고른다",
                     "항목마다 그 질문·답 길이만큼 입력이 는다. 첫 턴에 증거를 보낸 이어 묻기는 그 턴이 창 밖으로 밀리면 증거를 잃는다"],
+  history_chars:   ["이전 문답 글자 예산", "0 = 끔(항목 수만). 켜면 지난 질문은 <b>질문만</b> 싣고, 최신부터 이 글자 안에서 싣고, 넘친 앞부분은 「질문 / 답 앞부분」 줄 요약으로 싣는다(ADR-041)",
+                    "10턴 대화 뒤 앞 턴 질문 — 지금 방식(6항목) 0/5 정답 · 질문만 10턴 5/5 정답, 프롬프트 8,349→7,555토큰 <b>실측 12-14</b> · gemma4 는 프롬프트 캐시가 부분 재사용되지 않아 이력 글자는 매 턴 그대로 시간이다(12b 약 200토큰/초) <b>실측 12-14</b>"],
 };
 const PARAM_INFO = {
   temperature: ["temperature", "낮을수록 같은 질문에 같은 답. 높이면 표현이 다양해지는 대신 수치·근거를 틀리게 옮길 위험이 커진다 <em>추정</em>"],
@@ -214,6 +216,7 @@ function renderSettings() {
     let input;
     if (key === "tools") input = `<select data-k="${key}">${["off","lazy","summary","full"].map(v => `<option ${v===item.value?"selected":""}>${v}</option>`).join("")}</select>`;
     else if (key === "history_items") input = `<input type="number" min="0" max="${state.history_store_limit}" data-k="${key}" value="${item.value}">`;
+    else if (key === "history_chars") input = `<input type="number" min="0" max="60000" step="500" data-k="${key}" value="${item.value}">`;
     else input = sw(`data-k="${key}"`, item.value);
     const [name, what, eff] = CONTEXT_INFO[key];
     return `<tr><td>${name}<div class="hint">${what}</div><div class="eff">효과 — ${eff}</div></td><td>${input}</td><td>${badge(item.source)}</td>
@@ -255,7 +258,7 @@ function collect(mode, onlyChanged = true) {
   if (!sec) return { context, params };
   sec.querySelectorAll("[data-k]").forEach((el) => {
     const key = el.dataset.k;
-    const value = el.type === "checkbox" ? el.checked : (key === "history_items" ? parseInt(el.value, 10) : el.value);
+    const value = el.type === "checkbox" ? el.checked : (key === "history_items" || key === "history_chars" ? parseInt(el.value, 10) : el.value);
     if (!onlyChanged || value !== cfg.context[key].value) context[key] = value;
   });
   sec.querySelectorAll("[data-p]").forEach((el) => {

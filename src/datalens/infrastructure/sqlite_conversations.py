@@ -185,19 +185,24 @@ class SqliteConversationStore:
         ]
 
     def history(self, session_id: str, limit: int) -> tuple[dict[str, str], ...]:
-        """실행 상태 turn_state 모양({role, content}) — 최근 ``limit`` 항목(오래된 것부터)."""
+        """실행 상태 turn_state 모양({role, content}) — 최근 ``limit`` 항목(오래된 것부터).
+
+        user 항목에는 표시용 질문(``question``)도 단다 — 되살린 뒤 이력에 질문만 싣는다(ADR-041)."""
         if limit <= 0:
             return ()
         turns = (limit + 1) // 2
         with self._lock:
             rows = self._connection.execute(
-                "SELECT user_content, model_answer FROM conversation_turns WHERE session_id = ?"
+                "SELECT user_content, model_answer, question FROM conversation_turns WHERE session_id = ?"
                 " ORDER BY seq DESC LIMIT ?",
                 (session_id, turns),
             ).fetchall()
         items: list[dict[str, str]] = []
         for row in reversed(rows):
-            items.append({"role": "user", "content": row["user_content"]})
+            user = {"role": "user", "content": row["user_content"]}
+            if row["question"]:
+                user["question"] = row["question"]
+            items.append(user)
             items.append({"role": "assistant", "content": row["model_answer"]})
         return tuple(items[-limit:])
 

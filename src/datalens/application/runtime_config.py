@@ -53,7 +53,10 @@ ToolsLevel = Literal["off", "lazy", "summary", "full"]
 TOOLS_LEVELS = ("off", "lazy", "summary", "full")
 
 # 세션에 남기는 문답 항목의 상한. history_items 는 이 안에서만 고를 수 있다.
-HISTORY_STORE_LIMIT = 24
+# 24 → 40(ADR-041): agent 이력은 지난 질문만 실어 항목이 가볍다 — 창은 글자 예산(history_chars)이 정한다
+HISTORY_STORE_LIMIT = 40
+# history_chars 상한(글자). 26b 운영처럼 num_ctx 를 올리면 함께 올릴 수 있다
+HISTORY_CHARS_LIMIT = 60000
 
 # 모드별 "무엇을 싣나" 기본값. agent 는 지금까지의 동작과 같아야 한다(역호환).
 _CONTEXT_DEFAULTS: dict[Mode, dict[str, Any]] = {
@@ -64,7 +67,10 @@ _CONTEXT_DEFAULTS: dict[Mode, dict[str, Any]] = {
         # lazy — 이름·한 줄 설명·최상위 인자만 싣고, 모델이 원하면 get_tool_spec 으로 전체를 준다(2026-11-04).
         # full 은 도구 5개가 32,058자로 입력의 89% · num_ctx 대비 114%(잘림)였다(사용자 미리보기 실측).
         "tools": "lazy",
-        "history_items": 6,
+        # ADR-041: 개수가 아니라 글자 예산으로 세션 이력을 싣는다. 지난 user 항목은 질문만이라 10턴이 약 3.5천 자다
+        # (실측: 지금 방식 3턴 8,349토큰 → 질문만 10턴 7,555토큰). 예산 밖 앞 턴은 줄 요약으로 실린다
+        "history_items": HISTORY_STORE_LIMIT,
+        "history_chars": 8000,
     },
     "evidence": {
         # 이 모드의 시스템 프롬프트는 QueryForge 지침이 아니라 prompts/<locale>/evidence.txt 다.
@@ -77,6 +83,8 @@ _CONTEXT_DEFAULTS: dict[Mode, dict[str, Any]] = {
         # graphio 는 같은 판정 단위를 3턴까지 증거 없이 이어 묻는다(rca.llm.ask.compact_turns).
         # 첫 턴의 증거가 창에서 빠지지 않으려면 3턴 = 6항목이 들어가야 한다.
         "history_items": 6,
+        # 0 = 글자 예산 없음(지금처럼 개수만). 증거팩 원문이 이력에 그대로 있어야 한다(ADR-041 결정 4)
+        "history_chars": 0,
     },
 }
 
@@ -134,6 +142,8 @@ class Profile:
     tools: ToolsLevel
     history_items: int
     params: dict[str, Any]
+    # 이력 글자 예산(ADR-041). 0 이면 예산 없이 history_items 만 본다
+    history_chars: int = 0
     # 시스템 지시문 끝에 붙는 추가 지시 — 언어별(ko·ja)(2026-11-10 프롬프트 실험). 비면 지금 동작과 같다
     prompt_extra: dict[str, str] = field(default_factory=dict)
 
@@ -147,6 +157,7 @@ class Profile:
                 "memory": self.memory,
                 "tools": self.tools,
                 "history_items": self.history_items,
+                "history_chars": self.history_chars,
             },
             "params": dict(self.params),
         }
@@ -352,6 +363,10 @@ class RuntimeConfig:
         if key == "history_items":
             if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= HISTORY_STORE_LIMIT:
                 raise RuntimeConfigError(f"history_items must be an integer 0..{HISTORY_STORE_LIMIT}")
+            return value
+        if key == "history_chars":
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= HISTORY_CHARS_LIMIT:
+                raise RuntimeConfigError(f"history_chars must be an integer 0..{HISTORY_CHARS_LIMIT}")
             return value
         if not isinstance(value, bool):
             raise RuntimeConfigError(f"{key} must be true | false")
