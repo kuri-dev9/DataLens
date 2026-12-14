@@ -218,6 +218,32 @@ def _fix_sql_shapes(fixed: dict[str, Any], notes: list[str]) -> None:
                     fixed["select"] = [c for c in fixed["select"] if not (isinstance(c, dict) and c.get("column") == bucket["column"])] or None
                     if fixed["select"] is None:
                         fixed.pop("select")
+    # 2c) select 에서 결과에 이미 나오는 것을 뺀다 (서버 26b 재실측 2026-12-14 — 같은 거부를 5번 되풀이해 한도로 끝남)
+    #     · 집계 별칭(TOTAL_ATTEMPT) — 별칭은 집계 결과의 열 이름이지 표의 열이 아니다(UNKNOWN_COLUMN)
+    #     · 시간 버킷으로 묶은 원본 열(EVENT_TIME) — 버킷 별칭으로 이미 나온다(INVALID_QUERY_SPEC)
+    select = fixed.get("select")
+    if isinstance(select, list):
+        aliases = {a.get("alias") for a in fixed.get("aggregations") or () if isinstance(a, dict) and a.get("alias")}
+        bucketed = {g.get("column") for g in fixed.get("group_by") or () if isinstance(g, dict) and g.get("bucket")}
+        kept = []
+        for item in select:
+            col = item.get("column") if isinstance(item, dict) else None
+            if col and col in aliases:
+                notes.append(f"select: {col} 는 집계 별칭이라 빼냄(결과에 이미 나온다)")
+            elif col and col in bucketed:
+                notes.append(f"select: {col} 는 시간 버킷으로 묶은 원본 열이라 빼냄(버킷 별칭으로 나온다)")
+            else:
+                kept.append(item)
+        if len(kept) != len(select):
+            if kept:
+                fixed["select"] = kept
+            else:
+                fixed.pop("select")
+    # 2d) partition_scope 에 column·from·to 가 다 있고 kind 만 빠짐 → time_range (그 모양은 time_range 하나뿐)
+    scope = fixed.get("partition_scope")
+    if isinstance(scope, dict) and "kind" not in scope and {"column", "from", "to"} <= set(scope):
+        scope["kind"] = "time_range"
+        notes.append("partition_scope/kind: 빠짐 → time_range")
     # 3) filters {"COL": {"operator": .., "value": ..}} → {"all": [{"column": "COL", ...}]}
     filters = fixed.get("filters")
     if isinstance(filters, dict) and filters and not ({"all", "any_groups"} & set(filters)) and "column" not in filters \

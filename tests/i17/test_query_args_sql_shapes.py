@@ -50,3 +50,36 @@ def test_q4_sql_time_function_in_group_by_becomes_bucket() -> None:
     assert fixed["group_by"] == [{"column": "EVENT_TIME", "bucket": "hour", "alias": "HOUR"}] and notes
     assert normalize({"group_by": ["HOUR(EVENT_TIME)"], "select": [{"column": "EVENT_TIME"}]})[0] == {
         "group_by": [{"column": "EVENT_TIME", "bucket": "hour", "alias": "HOUR"}]}
+
+
+def test_26b_select_of_aggregation_alias_is_dropped() -> None:
+    """서버 26b 재실측(2026-12-14) Q2·Q7 — select 에 집계 별칭을 넣어 UNKNOWN_COLUMN 으로 5번 거부됐다."""
+    args = {"aggregations": [{"function": "sum", "column": "ATTEMPT", "alias": "TOTAL_ATTEMPT"},
+                             {"function": "sum", "column": "SUCCESS", "alias": "TOTAL_SUCCESS"}],
+            "partition_scope": {"kind": "time_range", "column": "EVENT_TIME",
+                                "from": "2026-12-10 17:09:00", "to": "2026-12-10 17:10:00"},
+            "select": ["TOTAL_ATTEMPT", "TOTAL_SUCCESS"], "source": {"table": "PM_COR_LTE_CALL_1M"}}
+    fixed, notes = normalize(args)
+    assert "select" not in fixed
+    assert any("별칭" in note for note in notes)
+
+
+def test_26b_raw_select_of_bucketed_column_is_dropped() -> None:
+    """서버 26b 재실측 Q4 — 시간 버킷으로 묶은 EVENT_TIME 을 select 에 raw 로 두어 INVALID_QUERY_SPEC 5번."""
+    args = {"aggregations": [{"function": "sum", "column": "FAIL_SUBS", "alias": "total_fail_subs"}],
+            "group_by": [{"alias": "hour_of_day", "bucket": "hour", "column": "EVENT_TIME"}],
+            "partition_scope": {"kind": "time_range", "column": "EVENT_TIME",
+                                "from": "2026-12-10 14:00:00", "to": "2026-12-10 17:59:59"},
+            "select": ["EVENT_TIME"], "source": {"table": "PM_COR_LTE_CALL_1M"}}
+    fixed, _ = normalize(args)
+    assert "select" not in fixed
+    assert fixed["group_by"] == [{"alias": "hour_of_day", "bucket": "hour", "column": "EVENT_TIME"}]
+
+
+def test_26b_partition_scope_without_kind_becomes_time_range() -> None:
+    """서버 26b 재실측 Q2 — column·from·to 는 있는데 kind 만 빠져 거부됐다."""
+    fixed, notes = normalize({"aggregations": [{"function": "sum", "column": "ATTEMPT", "alias": "a"}],
+                              "partition_scope": {"column": "EVENT_TIME", "from": "2026-12-10 15:00:00",
+                                                  "to": "2026-12-10 15:59:59"},
+                              "source": {"table": "PM_COR_LTE_CALL_1M"}})
+    assert fixed["partition_scope"]["kind"] == "time_range" and notes
