@@ -83,3 +83,13 @@ def test_26b_partition_scope_without_kind_becomes_time_range() -> None:
                                                   "to": "2026-12-10 15:59:59"},
                               "source": {"table": "PM_COR_LTE_CALL_1M"}})
     assert fixed["partition_scope"]["kind"] == "time_range" and notes
+
+
+def test_d4_grouped_limit_without_order_gets_desc_order() -> None:
+    """로컬 12b D4 Q5 — group_by ENB_ID + limit 3 에 order_by 가 없어 아무 3곳이 왔다."""
+    fixed, notes = normalize({"aggregations": [{"alias": "fail_subs_sum", "column": "FAIL_SUBS", "function": "sum"}],
+                              "group_by": ["ENB_ID"], "limit": 3, "source": {"table": "PM_COR_LTE_CALL_1M"}})
+    assert fixed["order_by"] == [{"column": "fail_subs_sum", "direction": "desc"}] and notes
+    untouched, _ = normalize({"aggregations": [{"alias": "n", "function": "count"}], "group_by": ["ENB_ID"], "limit": 3,
+                              "order_by": [{"column": "n", "direction": "asc"}], "source": {"table": "T"}})
+    assert untouched["order_by"] == [{"column": "n", "direction": "asc"}]

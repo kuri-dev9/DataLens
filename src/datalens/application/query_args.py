@@ -244,6 +244,12 @@ def _fix_sql_shapes(fixed: dict[str, Any], notes: list[str]) -> None:
     if isinstance(scope, dict) and "kind" not in scope and {"column", "from", "to"} <= set(scope):
         scope["kind"] = "time_range"
         notes.append("partition_scope/kind: 빠짐 → time_range")
+    # 2e) 묶음 집계에 limit 만 있고 order_by 가 없음 → 첫 집계 별칭 내림차순 (로컬 12b D4 Q5 — 정렬 없이 limit 3 이라
+    #     아무 3곳이 왔다). 정렬 없는 limit 은 어느 행이 올지 정해지지 않아 뜻이 없다; 「상위 N」이 이 모양의 유일한 쓰임이다
+    aggregations = [a for a in fixed.get("aggregations") or () if isinstance(a, dict) and a.get("alias")]
+    if fixed.get("group_by") and aggregations and fixed.get("limit") and not fixed.get("order_by"):
+        fixed["order_by"] = [{"column": aggregations[0]["alias"], "direction": "desc"}]
+        notes.append(f"order_by: 빠짐(limit 만 있음) → {aggregations[0]['alias']} 내림차순")
     # 3) filters {"COL": {"operator": .., "value": ..}} → {"all": [{"column": "COL", ...}]}
     filters = fixed.get("filters")
     if isinstance(filters, dict) and filters and not ({"all", "any_groups"} & set(filters)) and "column" not in filters \
