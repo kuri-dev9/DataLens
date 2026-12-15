@@ -2368,6 +2368,12 @@ Q4 ✗(1/2): select 에 bucket 항목 → schema 거부, 이어 group_by 에 "ho
 서버 배포본 재측정(5차 43d8f32, 2026-12-15): **10/10 · 평균 43.3초 · 회피 0** — Q3 2/2(날짜마다 따로 조회), Q4 3/3(시간 함수 모양이 거부 없이 버킷으로).
 남은 관찰(이 ADR 에서 더 고치지 않는다): ① Q4 3회 모두 to 를 2026-12-17 로 잘못 줘 여러 날이 함께 왔다 — 모델이 12-13 행만 골라 맞혔지만 행이 많으면 preview 에 걸린다 ② Q1 select 가 따옴표가 깨진 한 문자열("SUM(A) as A', 'SUM(B) as B'")이라 한 번 거부 ③ Q6 SUM(A - B) 식은 거부 3회 뒤 따로 합계로 회복.
 
+원본 행 보기(2026-12-15 · 사용자 「DB의 CF_APP_CODE테이블 데이터 5개만 조회해줘」 가 거절됨) — 위 7문항은 모두 집계 질문이라 이 경로를 재지 않았다.
+원인 ① 거절 문장은 graphio `rca/llm.py` 의 `_CHAT_SCOPE_RULE` 이다(DataLens 에는 그런 규칙이 없다) ② 표 이름은 `CM_APP_CODE` 이고 QueryForge 는 비슷한 이름을 알려 주지 않았다
+③ 거절이 없었더라도 DataLens 에서 `select *`·select 생략·`limit "20"` 이 모두 거부됐다(로컬 QF 로 재현).
+수정 ⑯ 열 목록을 본 표의 `select *`·select 생략은 앞 12열로 펼치고 빠진 열 이름을 내역에 적는다 ⑰ system.txt [데이터 보기] — 행을 요약하지 않고 표로 보인다(기본 10행)
+⑱ QueryForge 가 없는·허용되지 않은 표에 `did_you_mean` 을 준다(허용된 표에서만). DataLens 는 제안이 있으면 `TABLE_NOT_ALLOWED` 를 복구 가능으로 본다. ①은 graphio 쪽에서 고친다. LLM 을 거친 확인은 아직 없다.
+
 ### 열린 항목(이 ADR 범위 밖)
 
 - 비율 계산 오차: QueryForge 집계에 나눗셈이 없다. 계산 도구 또는 DataLens 후처리 검산 — 별도 계측.

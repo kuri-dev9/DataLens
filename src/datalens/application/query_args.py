@@ -103,6 +103,7 @@ def normalize(
 
     _fix_sql_shapes(fixed, notes)
     _fix_bucket_alias(fixed, keys, (table_columns or {}).get(str(table)) if table else None, notes)
+    _fix_raw_rows(fixed, table_columns or {}, notes)
 
     # 시간 아닌 열로 묶은 집계에 order_by 가 없으면 첫 집계값 내림차순 (로컬 12b D5 Q5 — 정렬 없는 1000+ 행의 앞
     # 20행에서 상위 3 을 골랐다). 행 집합은 같고 순서만 정해진다. 파티션 키(시간 열)로 묶은 추이는 건드리지 않는다
@@ -339,6 +340,44 @@ def _fix_sql_shapes(fixed: dict[str, Any], notes: list[str]) -> None:
             filters["all"] = [c for index, c in enumerate(filters["all"]) if index not in indexes[1:]]
             filters["all"][indexes[0]] = merged
             notes.append(f"filters: {column} eq 여러 개(AND, 늘 0행) → in {values}")
+
+
+#: `select *` 를 펼칠 때 싣는 열 수 — 표가 33~73열이라 전부는 QueryForge 상한에 걸리고 읽을 수도 없다
+RAW_ROW_COLUMNS = 12
+
+
+def _fix_raw_rows(fixed: dict[str, Any], table_columns: dict[str, Any], notes: list[str]) -> None:
+    """「테이블 데이터 보여줘」 모양 — `select *`·select 생략·limit "20" (2026-12-15 재현: 모두 거부됐다).
+
+    열 목록을 이번 턴에 봤을 때만 펼친다(표 정의 순서라 키 열이 앞이다). 싣지 못한 열 이름은 내역에 적어 모델이
+    빠진 열을 알고 답하거나 골라서 다시 조회하게 한다.
+    """
+    limit = fixed.get("limit")
+    if isinstance(limit, str) and limit.strip().isdigit():
+        fixed["limit"] = int(limit)
+        notes.append("limit: 문자열 → 정수")
+    if fixed.get("aggregations") or fixed.get("group_by"):
+        return
+    select = fixed.get("select")
+    items = [select] if isinstance(select, str) else select if isinstance(select, list) else []
+
+    def star(item: Any) -> bool:
+        name = item.get("column") if isinstance(item, dict) else item
+        return isinstance(name, str) and (name.strip() == "*" or name.strip().endswith(".*"))
+
+    if items and not any(star(item) for item in items):
+        return
+    source = fixed.get("source")
+    columns = list(table_columns.get(str(source.get("table"))) or ()) if isinstance(source, dict) else []
+    if not columns:
+        return
+    chosen = [item for item in items if not star(item)]
+    named = {item.get("column") for item in chosen if isinstance(item, dict)}
+    chosen += [{"column": c} for c in columns if c not in named][: max(0, RAW_ROW_COLUMNS - len(chosen))]
+    fixed["select"] = chosen
+    shown = {item.get("column") for item in chosen if isinstance(item, dict)}
+    rest = [c for c in columns if c not in shown]
+    notes.append(f"select: 전체 열 → {len(chosen)}개 열" + (f". 싣지 않은 열: {', '.join(rest)} — 필요하면 select 에 적는다" if rest else ""))
 
 
 _BUCKET_WORD = re.compile(r"(minute|hour|day|month)", re.I)

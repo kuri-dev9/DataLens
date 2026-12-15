@@ -152,3 +152,19 @@ def test_server_r4_sql_aggregate_in_select_duplicating_aggregations() -> None:
     fixed, _ = normalize({"source": {"table": "T"}, "select": ["SUM(ATTEMPT) as ATTEMPT"],
                           "aggregations": [{"function": "sum", "column": "ATTEMPT", "alias": "ATTEMPT"}]})
     assert fixed["aggregations"] == [{"function": "sum", "column": "ATTEMPT", "alias": "ATTEMPT"}] and "select" not in fixed
+
+
+def test_raw_rows_star_or_missing_select_expands_to_known_columns() -> None:
+    """「테이블 데이터 보여줘」(2026-12-15) — select *·select 생략·limit "20" 이 모두 거부됐다."""
+    cols = {"T": dict.fromkeys(["EVENT_TIME", "ENB_ID"] + [f"C{i}" for i in range(30)])}
+    for select in ({"select": ["*"]}, {"select": "*"}, {"select": [{"column": "*"}]}, {}):
+        fixed, notes = normalize({"source": {"table": "T"}, "limit": "20", **select}, {"T": ["EVENT_TIME"]}, cols)
+        assert [c["column"] for c in fixed["select"]][:3] == ["EVENT_TIME", "ENB_ID", "C0"] and len(fixed["select"]) == 12
+        assert fixed["limit"] == 20 and any("C29" in note for note in notes)
+    # 열을 골랐거나 집계면 그대로, 열 목록을 못 봤으면 추측하지 않는다
+    picked, _ = normalize({"source": {"table": "T"}, "select": ["ENB_ID"]}, None, cols)
+    assert picked["select"] == [{"column": "ENB_ID"}]
+    total, _ = normalize({"source": {"table": "T"}, "aggregations": [{"function": "count", "alias": "n"}]}, None, cols)
+    assert "select" not in total
+    unseen, _ = normalize({"source": {"table": "U"}, "select": ["*"]}, None, cols)
+    assert unseen["select"] == ["*"]

@@ -855,7 +855,7 @@ class BoundedAgent:
         pending_structured = False
         query_calls = 0
         partition_keys: dict[str, list[str]] = {}
-        table_columns: dict[str, set[str]] = {}
+        table_columns: dict[str, dict[str, None]] = {}  # 표 정의 순서를 지킨다(`select *` 펼치기)
 
         try:
             while True:
@@ -1254,7 +1254,7 @@ class BoundedAgent:
                         if isinstance(pkeys, list):
                             partition_keys[str(bounded["table"])] = [str(k) for k in pkeys]
                     if call.name == "schema" and bounded.get("table") and isinstance(bounded.get("columns"), list):
-                        names = {str(c["name"]) for c in bounded["columns"] if isinstance(c, dict) and c.get("name")}
+                        names = dict.fromkeys(str(c["name"]) for c in bounded["columns"] if isinstance(c, dict) and c.get("name"))
                         if names:
                             table_columns[str(bounded["table"])] = names
                     if call.name == "query":
@@ -1495,6 +1495,8 @@ class BoundedAgent:
     def _recoverable(cls, failure: QueryForgeFailure | None) -> bool:
         # retryable=False여도 인자를 고치면 통과할 수 있는 실패(UNKNOWN_COLUMN 등)가 많다.
         # 재시도로 결과가 달라질 수 없는 코드만 즉시 종료한다.
+        if failure is not None and failure.code == "TABLE_NOT_ALLOWED" and failure.candidates:
+            return True  # 표 이름 오타(CF_APP_CODE → CM_APP_CODE) — 쓸 수 있는 비슷한 표가 있으면 고쳐 다시 부른다
         return failure is not None and failure.code not in cls._TERMINAL_CODES
 
     @staticmethod

@@ -216,3 +216,12 @@ def test_partial_day_hint_for_cross_midnight_day_buckets() -> None:
     assert cut and "separately" in cut
     assert _partial_day_hint({**day, "partition_scope": {"kind": "time_range", "from": "2026-12-13 00:00:00", "to": "2026-12-14 23:59:59"}}) is None
     assert _partial_day_hint({**day, "partition_scope": {"kind": "time_range", "from": "2026-12-13 16:00:00", "to": "2026-12-13 16:59:59"}}) is None
+
+
+def test_table_typo_is_recoverable_only_with_a_similar_table() -> None:
+    """CF_APP_CODE → CM_APP_CODE (2026-12-15) — 비슷한 표가 있으면 고쳐 다시 부르고, 없으면 그대로 끝낸다."""
+    from datalens.application.agent import BoundedAgent
+    from datalens.ports.queryforge import QueryForgeFailure
+
+    assert BoundedAgent._recoverable(QueryForgeFailure("TABLE_NOT_ALLOWED", "x", False, candidates=("CM_APP_CODE",)))
+    assert not BoundedAgent._recoverable(QueryForgeFailure("TABLE_NOT_ALLOWED", "x", False))
