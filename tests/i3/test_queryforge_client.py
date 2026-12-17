@@ -306,3 +306,21 @@ async def test_data_proxy_preserves_queryforge_error_status_and_body() -> None:
         await data_client.aclose()
     assert result.status_code == 404
     assert result.payload == {"error": "not_found"}
+
+
+@pytest.mark.anyio
+async def test_no_auth_header_without_a_key() -> None:
+    captured = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json={"released": True, "rows": []})
+
+    data_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = McpQueryForgeClient("http://queryforge.test/mcp", "", data_base_url="http://queryforge.test", data_client=data_client)
+    try:
+        await client.release_application_session("s", 1)
+        await client.fetch_dataset_rows("ds_000001", "S" * 22, offset=0, limit=10, timeout_seconds=1)
+    finally:
+        await data_client.aclose()
+    assert len(captured) == 2 and all("x-api-key" not in request.headers for request in captured)

@@ -37,7 +37,7 @@ vi .env
 Replace every placeholder and set at least:
 
 - `DATALENS_API_KEY`
-- `DATALENS_QUERYFORGE_API_KEY`
+- `DATALENS_QUERYFORGE_API_KEY`, only if QueryForge has API keys (`QUERYFORGE_CLIENTS`); leave it empty otherwise
 - `DATALENS_QUERYFORGE_ENDPOINT`, ending in `/mcp`
 - `DATALENS_QUERYFORGE_DATA_BASE_URL`, the same QueryForge origin without `/mcp`
 - `DATALENS_OLLAMA_BASE_URL` and `DATALENS_OLLAMA_MODEL`

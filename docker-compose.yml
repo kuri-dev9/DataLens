@@ -54,6 +54,10 @@ services:
       # 받아 매 요청에 싣는다(QF ADR-035 · DataLens ADR-042). 비우면 용어 사전 없이 동작한다.
       # 예시: ../QueryForge/config/descriptions.yaml.example 을 같은 디렉터리의 descriptions.yaml 로 복사
       QUERYFORGE_DESCRIPTIONS_FILE: ${QUERYFORGE_DESCRIPTIONS_FILE:-}
+      # API 키(QUERYFORGE_CLIENTS)를 비우면 키 없이 뜬다 (QueryForge ADR-039). 공개한 주소가 127.0.0.1 일 때만 되므로 그 값을 알려 준다.
+      QUERYFORGE_BIND_HOST: ${QUERYFORGE_BIND_HOST:-127.0.0.1}
+      # 키 없는 QueryForge 는 아는 이름으로 온 요청만 받는다. DataLens 는 컨테이너 이름으로 부른다(DATALENS_QUERYFORGE_ENDPOINT).
+      QUERYFORGE_ALLOWED_HOSTS: ${QUERYFORGE_ALLOWED_HOSTS:-pp-queryforge}
       # 설정 화면 http://localhost:20001/ui (QueryForge ADR-034). **인증이 없다** — 아래 ports 의
       # 127.0.0.1 바인딩이 유일한 경계다. QUERYFORGE_BIND_HOST 를 올리는 환경에서는 이 값을 끈다.
       QUERYFORGE_UI_ENABLED: ${QUERYFORGE_UI_ENABLED:-y}

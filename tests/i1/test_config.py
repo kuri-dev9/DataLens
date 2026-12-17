@@ -52,8 +52,14 @@ def test_loc_ac5_invalid_country_fails_fast(monkeypatch: pytest.MonkeyPatch) -> 
 def test_required_secrets_fail_fast(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("DATALENS_API_KEY", raising=False)
     monkeypatch.delenv("DATALENS_QUERYFORGE_API_KEY", raising=False)
-    with pytest.raises(ValidationError):
-        Settings()
+    with pytest.raises(ValidationError, match="api_key"):
+        Settings(_env_file=None)
+
+
+def test_queryforge_key_is_optional(monkeypatch: pytest.MonkeyPatch) -> None:
+    """QueryForge 를 키 없이 띄우면 비워 둔다 (QueryForge ADR-039)."""
+    monkeypatch.delenv("DATALENS_QUERYFORGE_API_KEY", raising=False)
+    assert Settings(_env_file=None, api_key="x").queryforge_api_key.get_secret_value() == ""
 
 
 @pytest.mark.parametrize(

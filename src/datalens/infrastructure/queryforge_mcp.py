@@ -29,6 +29,11 @@ SENSITIVE_ERROR_KEYS = frozenset(
 )
 
 
+def auth_headers(api_key: str) -> dict[str, str]:
+    """QueryForge 로 보내는 인증 헤더. 키 없이 쓰는 QueryForge 에는 아무것도 보내지 않는다."""
+    return {"x-api-key": api_key} if api_key else {}
+
+
 class McpQueryForgeClient:
     def __init__(
         self,
@@ -42,7 +47,7 @@ class McpQueryForgeClient:
         data_client: httpx.AsyncClient | None = None,
     ) -> None:
         self._endpoint = endpoint
-        self._api_key = api_key
+        self._auth = auth_headers(api_key)
         self._data_base_url = data_base_url.rstrip("/") if data_base_url else None
         self._allowed_tools = allowed_tools
         # 초기화·도구 목록·ready용 짧은 상한.
@@ -52,7 +57,7 @@ class McpQueryForgeClient:
         self._call_timeout = call_timeout_seconds or default_timeout_seconds
         self._discovery_lock = asyncio.Lock()
         self._tools: tuple[QueryForgeToolDefinition, ...] = ()
-        self._data_client = data_client or httpx.AsyncClient(headers={"x-api-key": api_key})
+        self._data_client = data_client or httpx.AsyncClient(headers=self._auth)
         self._owns_data_client = data_client is None
         self._closed = False
 
@@ -78,7 +83,7 @@ class McpQueryForgeClient:
                 # `wait_for(remaining)` 이 턴 마감으로 다시 묶는다
                 client = await stack.enter_async_context(
                     httpx.AsyncClient(
-                        headers={"x-api-key": self._api_key},
+                        headers=self._auth,
                         timeout=httpx.Timeout(self._default_timeout, read=max(self._call_timeout, timeout)),
                     )
                 )
@@ -194,7 +199,7 @@ class McpQueryForgeClient:
         try:
             response = await self._data_client.post(
                 f"{self._data_base_url}/data/sessions/{encoded}/release",
-                headers={"x-api-key": self._api_key},
+                headers=self._auth,
                 timeout=min(timeout_seconds, self._call_timeout),
             )
             if response.status_code == 404:
@@ -249,7 +254,7 @@ class McpQueryForgeClient:
         try:
             response = await self._data_client.get(
                 f"{self._data_base_url}{path}",
-                headers={"x-api-key": self._api_key, "x-session-id": application_session_id},
+                headers={**self._auth, "x-session-id": application_session_id},
                 params=params,
                 timeout=min(timeout_seconds, self._call_timeout),
             )

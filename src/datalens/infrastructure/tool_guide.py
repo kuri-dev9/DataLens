@@ -17,6 +17,7 @@ from typing import Any
 
 import httpx
 
+from datalens.infrastructure.queryforge_mcp import auth_headers
 from datalens.ports.tool_guide import GuideLevel
 
 log = logging.getLogger("datalens.tool_guide")
@@ -82,7 +83,7 @@ class QueryForgeToolGuide:
         hidden_tools: frozenset[str] = frozenset({"guide"}),
     ) -> None:
         self._base_url = base_url.rstrip("/") if base_url else None
-        self._api_key = api_key
+        self._auth = auth_headers(api_key)
         self._cache_path = Path(cache_path) if cache_path else None
         self._refresh_seconds = refresh_seconds
         self._timeout = timeout_seconds
@@ -122,7 +123,7 @@ class QueryForgeToolGuide:
         try:
             async def get(params: dict[str, str]) -> dict[str, Any]:
                 response = await client.get(
-                    f"{self._base_url}/guide", params=params, headers={"x-api-key": self._api_key}, timeout=self._timeout,
+                    f"{self._base_url}/guide", params=params, headers=self._auth, timeout=self._timeout,
                 )
                 response.raise_for_status()
                 body = response.json()

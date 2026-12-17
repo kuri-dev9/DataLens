@@ -30,7 +30,8 @@ class Settings(BaseSettings):
     country: Literal["KR", "JP"] = "KR"
     queryforge_endpoint: AnyHttpUrl = "http://127.0.0.1:20001/mcp"
     queryforge_data_base_url: AnyHttpUrl = "http://127.0.0.1:20001"
-    queryforge_api_key: SecretStr
+    # QueryForge 를 키 없이 띄웠으면 비운다(QueryForge ADR-039). 비어 있으면 인증 헤더를 보내지 않는다.
+    queryforge_api_key: SecretStr = SecretStr("")
     # MCP 초기화·도구 목록·ready(헬스체크) 전용. 장애 감지를 늦추지 않도록 짧게 둔다.
     queryforge_timeout_seconds: float = Field(5.0, gt=0)
     # 실제 도구 호출과 Data API 상한. QueryForge 실측 최소값(query 60s, transform 60s,
