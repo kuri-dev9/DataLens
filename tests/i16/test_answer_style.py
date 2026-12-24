@@ -274,3 +274,14 @@ def test_new_call_after_verdict_gets_next_seq_and_stays_replayed(store):
     assert _row(store, "dls_a", 2)["verdict_from"] == "재현"
     store.attach_verdict("dls_a", {"final": "y"}, "t2")
     assert _row(store, "dls_a", 2)["final"] == "y" and _row(store, "dls_a", 1)["final"] == "x"
+
+
+def test_explain_flow_sums_up_after_comparing_and_bars_unbacked_claims():
+    """ADR-043 개정 — 값 나열로 끝내지 않되, 두 값이 없는 지표를 '평소와 비슷'하다고 쓰지 않게 한다."""
+    ko, ja = st.block(dict(st.DEFAULTS), "ko"), st.block(dict(st.DEFAULTS), "ja")
+    assert ko.index("평소와 비교:") < ko.index("그래서 어떤 상황인지") < ko.index("왜 그렇게 보는지")
+    assert "평소와 비슷하다고도 정상이라고도 쓰지 않는다" in ko and "보태지 않는다" in ko
+    assert ja.index("平常時との比較:") < ja.index("つまりどのような状況か") < ja.index("そう判断する理由")
+    assert "平常時と同程度とも正常とも書かない" in ja and "付け加えない" in ja
+    off = st.block({**st.DEFAULTS, "explain": False}, "ko")
+    assert "그래서 어떤 상황인지" not in off
