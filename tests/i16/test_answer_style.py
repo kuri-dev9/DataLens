@@ -28,7 +28,7 @@ def test_check_fills_defaults():
     {"nope": 1},
     {"markdown": 1},
     {"min_sentences": 0}, {"min_sentences": 10, "max_sentences": 5}, {"max_sentences": 51},
-    {"min_sentences": 2.5}, {"min_sentences": True}, {"guide": "yes"}, {"guide": 1},
+    {"min_sentences": 2.5}, {"min_sentences": True}, {"guide": "yes"}, {"guide": 1}, {"explain": "yes"},
     {"max_chars": 99}, {"max_chars": 10001}, {"max_chars": "300"},
     {"extra": "a\nb"}, {"extra": "x" * 301}, {"extra": f"{st.OPEN} 끼워 넣기"}, {"extra": 5},
 ])
@@ -50,6 +50,14 @@ def test_stored_legacy_defaults_upgrade_but_user_choices_stay():
     chosen = {**legacy, "max_sentences": 9}
     assert st.upgrade_stored(chosen) == chosen                                  # 사용자가 바꾼 값은 그대로
     assert st.check(st.upgrade_stored(chosen))["guide"] is True
+
+
+def test_1214_default_snapshot_upgrades_to_explain():
+    """서버 runtime.json 은 화면에서 저장하지 않아도 12-14 기본값을 통째로 담고 있다(ADR-043)."""
+    old = {"min_sentences": 2, "max_sentences": 10, "max_chars": None, "markdown": True, "guide": True, "extra": ""}
+    assert st.upgrade_stored(old) == st.DEFAULTS and st.DEFAULTS["explain"] is True
+    off = {**old, "explain": False}                                            # 껐다면 그대로 — 재시작해도 켜지지 않는다
+    assert st.check(st.upgrade_stored(off))["explain"] is False
 
 
 def test_runtime_config_upgrades_a_legacy_snapshot(tmp_path):
@@ -112,9 +120,36 @@ def test_enabled_replaces_only_the_zone():
     assert rec["settings"]["min_sentences"] == 3
 
 
+SHORT = {**ON, "explain": False, "max_sentences": 10}      # 12-14 방식으로 되돌린 설정
+
+
+def test_explain_default_asks_for_a_readable_explanation():
+    """ADR-043 — 결론 → 무슨 일인지 → 평소와 비교 → 이유 → 확인할 것. 용어 설명은 허용하되 숫자를 붙이지 않는다."""
+    out, _ = st.apply(MSG, None)
+    zone = out[out.index(st.OPEN):out.index(st.CLOSE)]
+    flow = [zone.index(w) for w in ("결론 한 문장", "무슨 일인지", "평소와 비교", "왜 그렇게 보는지", "다음에 확인할 것")]
+    assert flow == sorted(flow)
+    assert "그대로 옮겨 적지 않는다" in zone and "자료에 있는 것만 쓴다" in zone and "숫자와 근거 ID 를 붙이지 않는다" in zone
+    assert "꼭 필요한 것만 한 문장으로" not in zone and "제목은 쓰지 않는다" in zone and "합쇼체" in zone
+
+
+def test_explain_off_is_the_1214_text():
+    zone = st.block({**st.DEFAULTS, "explain": False, "max_sentences": 10})
+    assert "2~10문장" in zone and "꼭 필요한 것만 한 문장으로" in zone and "무슨 일인지" not in zone
+
+
+def test_japanese_zone_is_detected_without_the_korean_marker():
+    """graphio 는 2026-12-14 부터 ja 지시문 전체를 일본어로 보낸다 — 「**일본어**로」가 없어 한국어 구역이 끼워졌다."""
+    zone = f"{st.OPEN}\n8. 回答は質問に合わせて2〜10文で書く。\n{st.CLOSE}"
+    out, rec = st.apply(f"ルール\n5. 回答は日本語で書く。\n{zone}\n質問", None)
+    assert rec["lang"] == "ja" and "何が起きているか" in out and "무슨 일인지" not in out
+    # 한국어 답인데 증거에 일본 지명·문장이 있어도 한국어다
+    assert st.apply(f"{MSG}\n증거: APIサーバ 渋谷区", None)[1]["lang"] == "ko"
+
+
 def test_markdown_on_gives_the_order_but_no_fixed_headings():
     """2026-11-07 — 네 제목 틀을 없앴다. 2026-12-14 — 길이는 질문 맞춤, 어순은 첫 문장 직답."""
-    out, _ = st.apply(MSG, ON)
+    out, _ = st.apply(MSG, SHORT)
     zone = out[out.index(st.OPEN):out.index(st.CLOSE)]
     for h in ("## 결론", "## 근거", "## 영향 범위", "## 확인·조치"):
         assert h not in out
@@ -125,7 +160,7 @@ def test_markdown_on_gives_the_order_but_no_fixed_headings():
 def test_japanese_request_gets_a_japanese_zone_with_business_style():
     """2026-12-14 — ja 요청이면 구역 문구를 일본어로 쓴다(한국어 지시가 직역투·한글로 새었다)."""
     for marker in ("답(answer_ko 값)은 **일본어**로", "답은 **일본어**로"):
-        out, rec = st.apply(f"{marker}\n{ZONE}", ON)
+        out, rec = st.apply(f"{marker}\n{ZONE}", SHORT)
         assert rec["lang"] == "ja"
         zone = out[out.index(st.OPEN):out.index(st.CLOSE)]
         for h in ("## 結論", "## 根拠", "## 影響範囲", "## 確認・対処", "## 결론"):
@@ -136,11 +171,11 @@ def test_japanese_request_gets_a_japanese_zone_with_business_style():
 
 
 def test_guide_off_drops_order_and_tone_only():
-    out, _ = st.apply(MSG, {"guide": False})
+    out, _ = st.apply(MSG, {**SHORT, "guide": False})
     zone = out[out.index(st.OPEN):out.index(st.CLOSE)]
     assert "어순" not in zone and "합쇼체" not in zone
     assert "질문에 맞는 길이로" in zone and "제목은 쓰지 않는다" in zone
-    ja, _ = st.apply(f"답은 **일본어**로\n{ZONE}", {"guide": False})
+    ja, _ = st.apply(f"답은 **일본어**로\n{ZONE}", {**SHORT, "guide": False})
     assert "文体" not in ja and "語順" not in ja and "回答は2〜10文" in ja
 
 
