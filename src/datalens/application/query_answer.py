@@ -147,6 +147,24 @@ def fix_rank(question: str, arguments: Any, separates: dict[str, dict[str, list[
     return f"order_by: 질문이 묻는 {'실패' if tone == 'bad' else '성공'} {'비율' if rate else '건수'} {alias} 로 줄을 세움"
 
 
+def fix_order_name(arguments: Any, separates: dict[str, dict[str, list[str]]], columns: Any, functions: str) -> str | None:
+    """만들지 않은 실패 건수 이름(FAIL_COUNT)으로 줄을 세우면 시도 − 성공으로 그 이름을 만든다 — 이름의 뜻이 하나로 정해질 때만."""
+    if not isinstance(arguments, dict) or not arguments.get("group_by") or '"minus"' not in functions:
+        return None
+    order = arguments.get("order_by")
+    name = str(order[0].get("column") or "") if isinstance(order, list) and order and isinstance(order[0], dict) else ""
+    grouped = {_leaf(g.get("alias") or g.get("column")) if isinstance(g, dict) else _leaf(g) for g in arguments["group_by"]}
+    if (not re.fullmatch(r"\w+", name) or _concept(name) != "fail" or name in {str(a.get("alias")) for a in _aggregations(arguments)} | grouped
+            or not columns or name in columns):
+        return None
+    held = measures(arguments, separates)
+    if not {"attempt", "success"} <= set(held) or "fail" in held:
+        return None
+    arguments["aggregations"] = [*(arguments.get("aggregations") or ()),
+                                 {"function": "sum", "column": held["attempt"], "minus": held["success"], "alias": name}]
+    return f"aggregations: 정의하지 않은 {name} 을 {held['attempt']} - {held['success']} 로 만들어 줄을 세움"
+
+
 def fix_minimum(question: str, arguments: Any, separates: dict[str, dict[str, list[str]]], functions: str = "") -> str | None:
     """「시도 30건 이상」「성공률 95% 미만」 — 묶은 뒤의 값에 거는 조건(`having`)이다. 빠졌거나 행 조건(`filters`)으로 적었으면 옮긴다.
 
@@ -251,7 +269,8 @@ def empty_note(arguments: dict[str, Any], payload: dict[str, Any], labels: query
             parts.append(text)
     parts += [f"{h.get('alias')} {h.get('operator')} {h.get('value')}" for h in arguments.get("having") or () if isinstance(h, dict)]
     return ("맞는 행이 없다. 이번 조회의 조건: " + " / ".join(parts) + ". 답하기 전에 이 조건이 질문과 같은지 하나씩 다시 보고, 다르거나 "
-            "질문에 없는 조건이 있으면 고쳐 한 번 더 조회한다. 같은 조회는 되풀이하지 않는다. 그래도 없으면 이 조건으로 찾은 자료가 없다고 답한다")
+            "질문에 없는 조건이 있으면 고쳐 한 번 더 조회한다. 같은 조회는 되풀이하지 않는다. 그래도 없으면 이 조건으로 찾은 자료가 없다고 답한다 — "
+            "조건은 열 이름 · 부호가 아니라 쉬운 말로 적는다")
 
 
 # ── 답에 남길 것 ──────────────────────────────────────────────────────────────
@@ -332,6 +351,14 @@ def _metric_rows(kind: str, arguments: dict[str, Any], rows: list[dict[str, Any]
 
     if kind.startswith("rate") and len(rates) == 1:
         return [(r, v) for r in rows if (v := number(r, rates[0])) is not None]
+    totals = [str(a["alias"]) for a in _aggregations(arguments) if a.get("alias") and a.get("function") == "sum" and not a.get("where")]
+    if kind == "rate" and not rates and len(totals) == 2 and not sums:
+        # 시도 · 성공이 아닌 두 합계(재전송 ÷ 보낸 것) — 모든 줄에서 한쪽이 다른 쪽 이하일 때만 비율로 본다
+        for low, top in (totals, totals[::-1]):
+            values = [(r, number(r, low), number(r, top)) for r in rows]
+            if values and all(a is not None and b is not None and 0 <= a <= b for _, a, b in values):
+                return [(r, round(a / b * 100, 2)) for r, a, b in values if b]
+        return []
     if kind in sums:
         return [(r, v) for r in rows if (v := number(r, sums[kind][0])) is not None] if len(sums[kind]) == 1 else []
     if kind not in ("rate_good", "rate_fail", "fail") or rates or len(sums.get("attempt", ())) != 1 or len(sums.get("success", ())) != 1:

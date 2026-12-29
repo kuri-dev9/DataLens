@@ -406,7 +406,8 @@ def test_each_grouped_row_gets_its_ratio():
     rows = [{"KIND": "1", "A": 52394, "S": 23690}, {"KIND": "8", "A": 28849, "S": 28659}, {"KIND": "9", "A": 0, "S": 0}]
     arguments = spec(group_by=["KIND"])
     assert _ratios(arguments, {"row_count": 3, "preview": rows}) == {"S / A": {"1": "45.22%", "8": "99.34%"}}
-    assert _ratios(arguments, {"row_count": 9, "preview": rows}) == {}
+    # 줄이 잘렸어도 보이는 줄의 비율은 준다(ADR-051)
+    assert _ratios(arguments, {"row_count": 9, "preview": rows})["S / A"]["8"] == "99.34%"
 
 
 @pytest.mark.anyio

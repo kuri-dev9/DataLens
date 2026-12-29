@@ -248,10 +248,25 @@ def _fix_differences(fixed: dict[str, Any], notes: list[str]) -> None:
             fixed["select"] = kept
             if not kept:
                 fixed.pop("select")
-    for item in fixed.get("order_by") if isinstance(fixed.get("order_by"), list) else ():
-        found = _difference(item.get("column")) if isinstance(item, dict) else None
-        if found and (name(found[0]), name(found[1])) in written:
-            item["column"] = written[(name(found[0]), name(found[1]))]
+    # 정렬 · 조건 자리에 적은 뺄셈 — 같은 셈이 없으면 만들어 그 이름을 쓴다. 묶지 않은 조회의 식은 뜻이 줄마다라 두고 본다
+    for part, key in (("order_by", "column"), ("having", "alias"), ("having", "column")):
+        for item in fixed.get(part) if isinstance(fixed.get(part), list) else ():
+            found = _difference(item.get(key)) if isinstance(item, dict) else None
+            if not found:
+                continue
+            pair = (name(found[0]), name(found[1]))
+            if pair not in written:
+                same = next((a["alias"] for a in fixed.get("aggregations") or () if isinstance(a, dict) and a.get("function") == "sum"
+                             and a.get("alias") and (a.get("column"), a.get("minus")) == pair), None)
+                if same is None and not fixed.get("group_by"):
+                    continue
+                written[pair] = same or f"{pair[0]}_MINUS_{pair[1]}"
+                if same is None:
+                    fixed["aggregations"] = [*(fixed.get("aggregations") or ()),
+                                             {"function": "sum", "column": pair[0], "minus": pair[1], "alias": written[pair]}]
+            notes.append(f"{part}: {item[key]!r} → 집계 {written[pair]}")
+            item.pop(key)
+            item["alias" if part == "having" else "column"] = written[pair]
 
 
 _NOT_EACH = r"(?<!특)(?<!식)(?<!구)(?<!차)(?<!이)"

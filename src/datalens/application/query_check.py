@@ -24,9 +24,12 @@ from typing import Any
 Labels = dict[str, dict[str, dict[str, list[str]]]]
 
 _LOW = re.compile(r"가장\s*(?:낮|적|작)|제일\s*(?:낮|적|작)|최저|하위|(?:낮|적|작)은\s*(?:순|차례)|最も(?:低|少)|一番(?:低|少)|最低|最少|下位"
-                  r"|(?:低い|少ない)順|\b(?:lowest|fewest|bottom)\b", re.I)
+                  r"|(?:低い|少ない)順|\b(?:lowest|fewest|bottom)\b"
+                  # 「낮은 기지국 3곳」「低いSGWを下から3台」 — 몇 개를 고르라는 말이 붙으면 순위다
+                  r"|(?:낮|적|작)(?:은|았던|던)\s[^\n,.?]{0,20}?\d+\s*(?:곳|개|대|명)|(?:低い|少ない|低かった|少なかった)[^\n。、?？]{0,16}?\d+\s*(?:つ|台|箇所|か所|カ所|局)", re.I)
 _HIGH = re.compile(r"가장\s*(?:높|많|큰|크)|제일\s*(?:높|많|큰|크)|최고|상위|(?:높|많|큰)은?\s*(?:순|차례)|最も(?:高|多)|一番(?:高|多)|最高|最多"
-                   r"|上位|(?:高い|多い)順|\b(?:highest|most|top)\b", re.I)
+                   r"|上位|(?:高い|多い)順|\b(?:highest|most|top)\b"
+                   r"|(?:높|많|큰|컸)(?:은|았던|던)?\s[^\n,.?]{0,20}?\d+\s*(?:곳|개|대|명)|(?:高い|多い|高かった|多かった)[^\n。、?？]{0,16}?\d+\s*(?:つ|台|箇所|か所|カ所|局)", re.I)
 _RATE = re.compile(r"률|[가-힣]율|퍼센트|率|割合|%|\brates?\b|\bratio\b|percent", re.I)
 _COUNT = re.compile(r"시도|건수|횟수|인원|콜\s*수|試行|件数|回数|人数|呼数|attempts?|count", re.I)
 _GOOD = re.compile(r"성공|소통|成功|疎通|succ", re.I)
@@ -347,7 +350,7 @@ def split_kinds(question: str, arguments: Any, labels: Labels, separates: dict[s
     if not isinstance(group_by, list) or any(not (isinstance(g, dict) and g.get("bucket")) for g in group_by) or arguments.get("joins"):
         return None
     used = {_leaf(a.get(k)) for a in _aggregations(arguments) if a.get("function") in ("sum", "mean", "ratio_pct")
-            for k in ("column", "numerator", "numerator_minus", "denominator") if a.get(k)}
+            for k in ("column", "minus", "numerator", "numerator_minus", "denominator") if a.get(k)}
     opened = [c for c, measures in separates.get(table, {}).items() if used & set(measures) and _picked(arguments, c) == set()]
     if len(opened) != 1 or named_values(question, labels.get(table, {}).get(opened[0], {})):
         return None
@@ -395,13 +398,15 @@ def split_groups(question: str, arguments: Any, labels: Labels, separates: dict[
     return f"group_by: {column} 를 섞은 합계는 뜻이 없어 값마다 나눔"
 
 
-def kind_totals(arguments: dict[str, Any], payload: dict[str, Any], column: str, labels: Labels) -> dict[str, Any]:
-    """종류별로 나눈 결과 옆에 실을 것 — 값의 이름과, 모든 줄이 왔을 때의 건수 합계. 비율은 합치지 않는다."""
+def kind_totals(arguments: dict[str, Any], payload: dict[str, Any], column: str, labels: Labels, repeats: bool = False) -> dict[str, Any]:
+    """종류별로 나눈 결과 옆에 실을 것 — 값의 이름과, 모든 줄이 왔을 때의 건수 합계. 비율은 합치지 않는다.
+
+    ``repeats`` 면 같은 기록이 종류마다 되풀이된 줄이라 합계를 내지 않는다 — 여기서 낸 3배 합계를 모델이 그대로 답했다(ADR-051)."""
     table = str((arguments.get("source") or {}).get("table"))
     rows = [r for r in payload.get("preview") or () if isinstance(r, dict)]
     names = {v: n[0] for v, n in labels.get(table, {}).get(column, {}).items() if n and v in {str(r.get(column)) for r in rows}}
     out: dict[str, Any] = {"by": column, "names": names}
-    if len(arguments.get("group_by") or ()) == 1 and rows and payload.get("row_count") == len(rows):
+    if not repeats and len(arguments.get("group_by") or ()) == 1 and rows and payload.get("row_count") == len(rows):
         for a in _aggregations(arguments):
             values = [r.get(str(a.get("alias"))) for r in rows]
             if a.get("function") in ("sum", "count") and a.get("alias"):
@@ -540,12 +545,13 @@ def problems(question: str, arguments: Any, labels: Labels, ratio_supported: boo
 _CONCEPTS = (("attempt", re.compile(r"attempt|시도|試行", re.I)), ("success", re.compile(r"succ|성공|成功", re.I)),
              ("fail", re.compile(r"fail|실패|失敗", re.I)))
 _CONCEPTS_BY_NAME = dict(_CONCEPTS)
+_PEOPLE = re.compile(r"subs(?:$|_|criber)|users?|가입자|사용자|인원|加入者|利用者|人数", re.I)
 _NUMBER = re.compile(r"^-?\d[\d,]*(?:\.\d+)?$")
 
 
 def _concept(name: str) -> str | None:
-    if _RATE.search(name) or _RATE_NAME.search(name):
-        return None
+    if _RATE.search(name) or _RATE_NAME.search(name) or _PEOPLE.search(name):
+        return None  # 실패 「가입자」는 사람 수다 — 실패 건수가 아니다
     hits = [key for key, pattern in _CONCEPTS if pattern.search(name)]
     return hits[0] if len(hits) == 1 else None
 
