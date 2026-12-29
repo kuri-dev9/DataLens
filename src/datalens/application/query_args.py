@@ -54,9 +54,10 @@ _SHAPES: dict[str, str] = {
     ),
     "aggregations": (
         'aggregations 는 [{"function":"count","alias":"n"},{"function":"sum","column":"C","alias":"s"}] 모양이다. '
-        "alias 는 반드시 준다"
+        "alias 는 반드시 준다. 비율(성공률 등)은 도구가 받으면 "
+        '{"function":"ratio_pct","numerator":"S","denominator":"A","alias":"R"} 로 만든다'
     ),
-    "order_by": 'order_by 는 [{"column":"열 또는 집계 alias","direction":"desc"}] 이다',
+    "order_by": 'order_by 는 [{"column":"열 또는 집계 alias","direction":"asc|desc"}] 이다. 가장 낮은 것은 asc, 가장 높은 것은 desc',
     "select": (
         'select 는 [{"column":"C"}] 모양이다. select 와 aggregations 중 하나는 반드시 준다(둘 다 없으면 거절된다). '
         "집계와 함께면 select 의 열은 group_by 에도 있어야 한다"
@@ -80,10 +81,12 @@ def normalize(
     arguments: Any,
     partition_keys: dict[str, list[str]] | None = None,
     table_columns: dict[str, set[str]] | None = None,
+    rank: str = "desc",
 ) -> tuple[Any, list[str]]:
     """뜻이 바뀌지 않는 모양 고침만 한다. (고친 인자, 고친 내역) — 고칠 것이 없으면 내역이 빈다.
 
     ``partition_keys`` — 이번 턴에 `schema` 로 본 표의 파티션 키(표 → 키 목록). 있으면 아래 두 가지도 고친다.
+    ``rank`` — 빠진 order_by 를 채울 방향. 질문이 가장 낮은 쪽을 물으면 부르는 쪽이 ``asc`` 를 준다(ADR-044).
     """
     if not isinstance(arguments, dict):
         return arguments, []
@@ -101,7 +104,8 @@ def normalize(
         scope["column"] = keys[0]
         notes.append(f"partition_scope/column: 빠짐 → 표 {table} 의 파티션 키 {keys[0]}")
 
-    _fix_sql_shapes(fixed, notes)
+    word = "오름차순" if rank == "asc" else "내림차순"
+    _fix_sql_shapes(fixed, notes, rank)
     _fix_bucket_alias(fixed, keys, (table_columns or {}).get(str(table)) if table else None, notes)
     _fix_raw_rows(fixed, table_columns or {}, notes)
 
@@ -111,8 +115,8 @@ def normalize(
     group_by = fixed.get("group_by")
     if (isinstance(group_by, list) and group_by and aggregations and not fixed.get("order_by") and isinstance(keys, list)
             and all(isinstance(g, str) and g not in keys for g in group_by)):
-        fixed["order_by"] = [{"column": aggregations[0]["alias"], "direction": "desc"}]
-        notes.append(f"order_by: 빠짐 → {aggregations[0]['alias']} 내림차순(큰 묶음부터 보이게)")
+        fixed["order_by"] = [{"column": aggregations[0]["alias"], "direction": rank}]
+        notes.append(f"order_by: 빠짐 → {aggregations[0]['alias']} {word}({'작은' if rank == 'asc' else '큰'} 묶음부터 보이게)")
 
     filters = fixed.get("filters")
     if isinstance(filters, list):
@@ -183,12 +187,14 @@ _SQL_AGGREGATE = re.compile(r"^\s*(sum|count|mean|avg|min|max|stddev|variance)\s
 _RANGE_OPERATORS = {"between"}
 
 
-def _fix_sql_shapes(fixed: dict[str, Any], notes: list[str]) -> None:
+def _fix_sql_shapes(fixed: dict[str, Any], notes: list[str], rank: str = "desc") -> None:
     """SQL 버릇으로 쓴 모양을 QuerySpec 으로 — 뜻이 하나뿐인 것만 (ADR-042 재실측 2026-12-14).
 
     규칙을 받지 않고 바로 부른 query 가 이 모양으로 거부되고, 고치다가 복구 예산(5)을 다 써 도구 한도로 끝났다
     (Q4·Q5·Q7). 집계 함수 대문자 · select 의 "열" 문자열 · "SUM(X) as y" · 열 이름을 키로 쓴 filters/partition_scope.
     """
+    # 0) 시간 묶음을 다른 낱말로 적은 것 — {"field":T,"format":"yyyy-MM-dd HH"}·{"column":T,"interval":"1h"} → 버킷 (ADR-045)
+    _fix_bucket_words(fixed, notes)
     # 1) aggregations 의 function 대문자 → 소문자 ("SUM" 과 "sum" 은 같은 뜻)
     for index, item in enumerate(fixed.get("aggregations") or ()):
         if isinstance(item, dict) and isinstance(item.get("function"), str) and item["function"] != item["function"].lower():
@@ -255,11 +261,14 @@ def _fix_sql_shapes(fixed: dict[str, Any], notes: list[str]) -> None:
     if isinstance(select, list):
         aliases = {a.get("alias") for a in fixed.get("aggregations") or () if isinstance(a, dict) and a.get("alias")}
         bucketed = {g.get("column") for g in fixed.get("group_by") or () if isinstance(g, dict) and g.get("bucket")}
+        # 버킷 별칭도 결과의 열 이름이다 — select 에 한 번 더 적으면 UNKNOWN_COLUMN 이고, 모델은 같은 것을 되풀이해 실패로 끝났다
+        aliases |= {g.get("alias") or f"{g.get('column')}_{g['bucket']}" for g in fixed.get("group_by") or ()
+                    if isinstance(g, dict) and g.get("bucket")}
         kept = []
         for item in select:
             col = item.get("column") if isinstance(item, dict) else None
             if col and col in aliases:
-                notes.append(f"select: {col} 는 집계 별칭이라 빼냄(결과에 이미 나온다)")
+                notes.append(f"select: {col} 는 집계·시간 묶음의 별칭이라 빼냄(결과에 이미 나온다)")
             elif col and col in bucketed:
                 notes.append(f"select: {col} 는 시간 버킷으로 묶은 원본 열이라 빼냄(버킷 별칭으로 나온다)")
             else:
@@ -278,8 +287,8 @@ def _fix_sql_shapes(fixed: dict[str, Any], notes: list[str]) -> None:
     #     아무 3곳이 왔다). 정렬 없는 limit 은 어느 행이 올지 정해지지 않아 뜻이 없다; 「상위 N」이 이 모양의 유일한 쓰임이다
     aggregations = [a for a in fixed.get("aggregations") or () if isinstance(a, dict) and a.get("alias")]
     if fixed.get("group_by") and aggregations and fixed.get("limit") and not fixed.get("order_by"):
-        fixed["order_by"] = [{"column": aggregations[0]["alias"], "direction": "desc"}]
-        notes.append(f"order_by: 빠짐(limit 만 있음) → {aggregations[0]['alias']} 내림차순")
+        fixed["order_by"] = [{"column": aggregations[0]["alias"], "direction": rank}]
+        notes.append(f"order_by: 빠짐(limit 만 있음) → {aggregations[0]['alias']} {'오름차순' if rank == 'asc' else '내림차순'}")
     # 2f) group_by {"column":T,"function":"hour"} → bucket · order_by 의 대문자 방향·alias 키 · 최상위 table → source
     group_by = fixed.get("group_by")
     if isinstance(group_by, list):
@@ -299,6 +308,11 @@ def _fix_sql_shapes(fixed: dict[str, Any], notes: list[str]) -> None:
                 if "column" not in item and isinstance(item.get("alias"), str):
                     item["column"] = item.pop("alias")
                     notes.append(f"order_by/{index}: alias → column")
+                for flag, on, off in (("desc", "desc", "asc"), ("asc", "asc", "desc")):
+                    if isinstance(item.get(flag), bool):
+                        value = item.pop(flag)
+                        item.setdefault("direction", on if value else off)
+                        notes.append(f"order_by/{index}: {flag} → direction")
                 if isinstance(item.get("direction"), str) and item["direction"] != item["direction"].lower():
                     item["direction"] = item["direction"].lower()
                     notes.append(f"order_by/{index}: direction 소문자로")
@@ -381,6 +395,73 @@ def _fix_raw_rows(fixed: dict[str, Any], table_columns: dict[str, Any], notes: l
 
 
 _BUCKET_WORD = re.compile(r"(minute|hour|day|month)", re.I)
+
+
+_UNIT_WORDS = (("minute", re.compile(r"^(?:1\s*)?(?:min(?:ute)?s?|m|분|分)$", re.I)), ("hour", re.compile(r"^(?:1\s*)?(?:hours?|hourly|h|시간|時間)$", re.I)),
+               ("day", re.compile(r"^(?:1\s*)?(?:days?|daily|date|d|일|日)$", re.I)), ("month", re.compile(r"^(?:1\s*)?(?:months?|monthly|mo|월|月)$", re.I)))
+
+
+_TRUNC = re.compile(r"date_trunc\s*\(\s*(?:'(?P<u1>\w+)'\s*,\s*)?(?P<column>\w+)(?:\s*,\s*'(?P<unit>\w+)')?\s*\)", re.I)
+
+
+def _unit_of(text: str) -> str | None:
+    """단위 낱말("1h"·"hour") 또는 날짜 서식("yyyy-MM-dd HH"·"%Y-%m-%d %H")이 뜻하는 시간 묶음. 모르면 None."""
+    for unit, pattern in _UNIT_WORDS:
+        if pattern.match(text.strip()):
+            return unit
+    if not re.search(r"%Y|%y|yy|%H|HH", text):
+        return None
+    if re.search(r"%i|%M(?![a-z])|mm", text) and re.search(r"%H|HH", text):
+        return None if re.search(r":00|[: ]0+$", text) else "minute"
+    if re.search(r"%H|%h|HH|hh", text):
+        return "hour"
+    if re.search(r"%d|%e|dd|DD", text):
+        return "day"
+    return "month" if re.search(r"%m|MM", text) else None
+
+
+def _fix_bucket_words(fixed: dict[str, Any], notes: list[str]) -> None:
+    group_by = fixed.get("group_by")
+    if isinstance(group_by, dict):
+        fixed["group_by"] = group_by = [group_by]
+        notes.append("group_by: 객체 하나 → [객체]")
+    # {"column":T,"function":"date_trunc"} 처럼 단위가 빠졌으면 select 의 date_trunc(T,'hour') 에서 읽는다
+    truncs = {m.group("column"): m.group("unit") or m.group("u1") or "" for item in (fixed.get("select") if isinstance(fixed.get("select"), list) else ())
+              for m in [_TRUNC.search(str(item.get("column") if isinstance(item, dict) else item))] if m}
+    for item in group_by if isinstance(group_by, list) else ():
+        if isinstance(item, dict) and not item.get("bucket") and "trunc" in str(item.get("function") or "").lower() and item.get("column") in truncs:
+            item.pop("function")
+            item["unit"] = truncs[item["column"]]
+    if fixed.get("filters") == {}:
+        fixed.pop("filters")
+        notes.append("filters: 빈 조건을 빼냄")
+    elif isinstance(fixed.get("filters"), dict) and isinstance(fixed["filters"].get("all"), list):
+        nested = fixed["filters"]["all"]
+        if any(isinstance(c, dict) and set(c) == {"all"} and isinstance(c["all"], list) for c in nested):
+            fixed["filters"]["all"] = [x for c in nested for x in (c["all"] if isinstance(c, dict) and set(c) == {"all"} else [c])]
+            notes.append("filters.all: 겹친 all 을 폄")
+    for index, item in enumerate(group_by if isinstance(group_by, list) else ()):
+        if not isinstance(item, dict):
+            continue
+        column = item.get("column") or item.get("field") or item.get("name")
+        word = next((str(item[k]) for k in ("bucket", "format", "interval", "unit", "granularity", "time_bucket") if isinstance(item.get(k), str)), None)
+        unit = _unit_of(word) if word else None
+        if not isinstance(column, str) or unit is None or (set(item) <= {"column", "bucket", "alias"} and item.get("bucket") == unit):
+            continue
+        alias = item.get("alias")
+        group_by[index] = {"column": column, "bucket": unit, "alias": alias if isinstance(alias, str) and alias and alias != column else f"{unit.upper()}_BUCKET"}
+        notes.append(f"group_by/{index}: {word!r} → 시간 버킷 {unit}")
+    select = fixed.get("select")
+    buckets = {g["column"] for g in fixed.get("group_by") or () if isinstance(g, dict) and g.get("bucket")}
+
+    def dead(item: Any) -> bool:
+        found = _TRUNC.search(str(item.get("column") if isinstance(item, dict) else item or ""))
+        return item is None or bool(found and found.group("column") in buckets)
+    if isinstance(select, list) and any(dead(item) for item in select):
+        fixed["select"] = [item for item in select if not dead(item)]
+        notes.append("select: 빈 항목·시간 자르기 식을 빼냄(묶음의 별칭으로 나온다)")
+        if not fixed["select"]:
+            fixed.pop("select")
 
 
 def _fix_bucket_alias(fixed: dict[str, Any], keys: list[str] | None, columns: set[str] | None, notes: list[str]) -> None:

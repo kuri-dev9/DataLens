@@ -37,7 +37,7 @@ from datalens.ports.queryforge import (
     QueryForgeToolDefinition,
     QueryForgeUnavailable,
 )
-from datalens.application import query_args
+from datalens.application import query_answer, query_args, query_check
 from datalens.application.grounding import collect_facts, safe_measure
 from datalens.application.question import has_question_marker, question_of
 from datalens.observability import current_request_id, safe_log_value
@@ -103,6 +103,15 @@ _AGG_MEANING = {
     "stddev": "STDDEV({c})",
     "variance": "VARIANCE({c})",
 }
+
+
+def _ratio_meaning(item: dict[str, Any]) -> str:
+    top = f"SUM({item.get('numerator')})"
+    if item.get("numerator_minus"):
+        top = f"({top} - SUM({item['numerator_minus']}))"
+    return f"{top} / SUM({item.get('denominator')}) x 100, already a percentage"
+
+
 _COUNT_ROWS = ("COUNT(*) — number of rows matching the filters (a row count, not an event/failure count; "
                "for event totals sum the count column)")
 
@@ -122,15 +131,32 @@ def _group_key(item: Any) -> str:
 RATIO_MAX_AGGREGATES = 4
 
 
-def _ratios(arguments: dict[str, Any], payload: dict[str, Any]) -> dict[str, str]:
+def _group_ratios(arguments: dict[str, Any], payload: dict[str, Any], aliases: list[str]) -> dict[str, Any]:
+    """묶음 집계의 줄마다 두 합계의 비율 — 종류별 성공률을 모델이 손으로 나눠 99.34% 를 99.31% 로 적었다(ADR-045).
+
+    합계가 둘이고, 줄이 다 왔고, 모든 줄에서 한쪽이 다른 쪽 이하일 때만 준다."""
+    rows = [row for row in payload.get("preview") or () if isinstance(row, dict)]
+    if len(aliases) != 2 or not rows or len(rows) > GROUPED_PREVIEW_ROWS or payload.get("row_count") != len(rows):
+        return {}
+    keys = [str(g.get("alias") or f"{g.get('column')}_{g.get('bucket')}") if isinstance(g, dict) else str(g).split(".")[-1]
+            for g in arguments["group_by"]]
+    if any(not isinstance(row.get(name), (int, float)) for row in rows for name in aliases) or any(key not in row for row in rows for key in keys):
+        return {}
+    for a, b in (aliases, aliases[::-1]):
+        if all(0 <= row[a] <= row[b] for row in rows):
+            return {f"{a} / {b}": {" · ".join(str(row[key]) for key in keys): f"{row[a] / row[b] * 100:.2f}%" for row in rows if row[b]}}
+    return {}
+
+
+def _ratios(arguments: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
     """한 행 집계 결과의 합계·건수 둘씩의 비율(작은 값 ÷ 큰 값 × 100, 소수 둘째 자리).
 
     모델이 손으로 나눈 성공률이 매번 틀렸다(471,557 ÷ 475,921 → 98.8%, 실제 99.08% · 재실측 2026-12-14 Q1·Q2·Q7).
     QueryForge 집계에는 나눗셈이 없다 — 데이터를 다 주고 판단만 하게, 비율도 계산해서 준다(ADR-042)."""
-    if arguments.get("group_by"):
-        return {}
     aliases = [str(item.get("alias")) for item in arguments.get("aggregations") or ()
                if isinstance(item, dict) and item.get("function") in ("sum", "count") and item.get("alias")]
+    if arguments.get("group_by"):
+        return _group_ratios(arguments, payload, aliases)
     if not 2 <= len(aliases) <= RATIO_MAX_AGGREGATES:
         return {}
     preview = payload.get("preview")
@@ -161,7 +187,7 @@ def _partial_group_hint(arguments: dict[str, Any], payload: dict[str, Any]) -> s
         return None
     return (f"PARTIAL: only {len(preview)} of {total}{'+' if total >= 1000 else ''} grouped rows are shown. "
             "Do not total, rank or describe a trend from these rows — re-query so the whole answer fits: "
-            "top N → order_by the aggregation alias desc + limit N; per hour/day → "
+            "top N → order_by the aggregation alias (desc for highest, asc for lowest) + limit N; per hour/day → "
             "group_by {\"column\":T,\"bucket\":\"hour\"|\"day\",\"alias\":A} instead of the raw time column.")
 
 
@@ -191,6 +217,10 @@ def _aggregation_meaning(arguments: dict[str, Any]) -> list[str]:
         fn, col = str(item["function"]), item.get("column")
         if fn == "count" and not col:
             text = _COUNT_ROWS
+        elif fn == "ratio_pct":
+            text = _ratio_meaning(item)
+        elif item.get("minus"):
+            text = f"SUM({col}) - SUM({item['minus']}), a difference of totals"
         else:
             text = _AGG_MEANING.get(fn, f"{fn.upper()}({{c}})").format(c=col or "*")
         where = item.get("where")
@@ -216,6 +246,64 @@ _FINAL_WITHOUT_TOOLS = {
     "ja": "[DataLens 案内] これ以上ツールは呼べません。これまでのツール結果と上の文脈だけで質問に答えてください。"
           "照会できなかったものは照会できなかったと述べ、受け取っていない数値は書かないでください。"
           "実行できなかった照会を実行したと書かないでください — 結果を受け取った照会だけが実行したものです。",
+}
+#: 묶음 집계의 줄은 표본이 아니라 답이다 — preview 설정이 작아도 이만큼은 모델에 준다(하루 24시간 · 콜 유형 11종)
+GROUPED_PREVIEW_ROWS = 24
+# 끝내 조회하지 못했을 때의 답(ADR-045). 오류 코드·열 이름 대신 무엇을 못 했는지와 다시 물을 방법을 말한다. 수치는 쓰지 않는다
+_FAILED_ANSWER = {
+    "ko": "질문하신 내용을 조회하지 못했습니다.{period} {reason}\n{advice}",
+    "ja": "ご質問の内容を照会できませんでした。{period}{reason}\n{advice}",
+}
+_FAILED_PERIOD = {"ko": " {start}부터 {end}까지의 자료를 찾으려 했습니다.", "ja": "{start}から{end}までのデータを照会しようとしました。"}
+_FAILED_REASONS = {
+    "denied": ("그 자료는 이 화면에서 조회할 수 없게 되어 있습니다.", "このデータは、この画面からは照会できない設定になっています。"),
+    "large": ("한 번에 읽을 수 있는 양을 넘었습니다.", "一度に読み取れる量を超えました。"),
+    "time": ("정해진 시간 안에 조회가 끝나지 않았습니다.", "制限時間内に照会が終わりませんでした。"),
+    "shape": ("조회 조건을 여러 번 고쳐 봤지만 맞는 조건을 만들지 못했습니다.", "照会条件を何度か直しましたが、正しい条件を作れませんでした。"),
+}
+_FAILED_ADVICE = {
+    "denied": ("다른 자료로 볼 수 있는 내용인지 관리자에게 확인해 주세요.", "他のデータで確認できるか、管理者にお問い合わせください。"),
+    "large": ("기간을 줄이거나 기지국·장비를 하나로 정해 다시 물어봐 주세요.", "期間を短くするか、基地局・装置を一つに絞って、もう一度お尋ねください。"),
+    "time": ("기간을 줄이거나 잠시 뒤에 다시 물어봐 주세요.", "期間を短くするか、しばらくしてからもう一度お尋ねください。"),
+    "shape": ("날짜와 시각, 콜 종류, 보고 싶은 값(건수·성공률 등)을 하나씩 적어 다시 물어봐 주세요.",
+              "日付と時刻、呼の種類、見たい値(件数・成功率など)を一つずつ書いて、もう一度お尋ねください。"),
+}
+_FAILED_KIND = {"TABLE_NOT_ALLOWED": "denied", "UNAUTHORIZED": "denied", "CAPABILITY_NOT_ENABLED": "denied",
+                "RESULT_TOO_LARGE": "large", "PARTITION_SCOPE_TOO_WIDE": "large", "QUERY_COST_EXCEEDED": "large",
+                "CONFIRMATION_REQUIRED": "large", "QUERY_TIMEOUT": "time", "RESOURCE_LIMIT_EXCEEDED": "time"}
+
+
+def _failed_answer(exc: Exception, step: dict[str, Any], locale: str | None) -> str:
+    lang = "ja" if locale == "ja" else "ko"
+    side = 1 if lang == "ja" else 0
+    kind = "time" if isinstance(exc, AgentTimeoutError) else _FAILED_KIND.get(str(step.get("upstream_code") or ""), "shape")
+    scope = (step.get("intent") or {}).get("partition_scope") or {}
+    start, end = (str(scope.get(k) or "").replace("T", " ")[:16] for k in ("from", "to"))
+    period = _FAILED_PERIOD[lang].format(start=start, end=end) if start and end else ""
+    return _FAILED_ANSWER[lang].format(period=period, reason=_FAILED_REASONS[kind][side], advice=_FAILED_ADVICE[kind][side])
+
+
+# 답의 표에서 값이 다른 이름의 칸에 들어갔을 때 한 번 더 쓰게 하는 지시(ADR-044). 맞는 행을 그대로 준다
+_TABLE_RETRY = {
+    "ko": "[DataLens 안내] 방금 답에 값이 다른 이름으로 적힌 곳이 있습니다(예: 시도와 성공이 바뀜). 조회 결과의 해당 행은 다음과 같습니다: {rows}\n"
+          "열 이름과 값을 이 결과대로 맞춰 답 전체를 다시 쓰세요. 도구는 다시 부르지 말고, 고쳤다는 말은 쓰지 마세요.",
+    "ja": "[DataLens 案内] 直前の回答に、値が別の名前で書かれている箇所があります(例: 試行と成功が逆)。照会結果の該当行は次のとおりです: {rows}\n"
+          "列名と値をこの結果どおりに合わせ、回答全体を書き直してください。ツールは呼ばず、修正した旨は書かないでください。",
+}
+# 순위를 물었는데 그 순위의 기준 값이 답에 없을 때 한 번 더 쓰게 하는 지시(ADR-046)
+_RANK_VALUE_RETRY = {
+    "ko": "[DataLens 안내] 방금 답에 순위를 정한 값이 빠졌습니다. 조회 결과: {rows}\n{name} 이(가) 순위의 기준입니다({meaning}). "
+          "말한 대상마다 이 값을 함께 적어 답 전체를 다시 쓰세요. 도구는 다시 부르지 말고, 고쳤다는 말은 쓰지 마세요.",
+    "ja": "[DataLens 案内] 直前の回答に、順位を決めた値がありません。照会結果: {rows}\n{name} が順位の基準です({meaning})。"
+          "挙げた対象ごとにこの値を添えて、回答全体を書き直してください。ツールは呼ばず、修正した旨は書かないでください。",
+}
+_RANK_VALUE_LINE = {"ko": "\n\n순위의 기준 값: {rows}", "ja": "\n\n順位の基準値: {rows}"}
+# 조회는 했는데 그 결과에 없는 수를 답에 적었을 때 한 번 더 쓰게 하는 지시(ADR-046)
+_WRONG_NUMBER_RETRY = {
+    "ko": "[DataLens 안내] 방금 답의 {v} 은(는) 조회 결과에 없는 수입니다. 조회 결과의 값을 그대로 옮겨 답 전체를 다시 쓰세요. 시도와 성공의 차는 "
+          "failures 의 값을 쓰고, 오늘은 {today} 이니 연도는 그에 맞춥니다. 필요한 값이 결과에 없으면 그 값을 조회하세요. 고쳤다는 말은 쓰지 마세요.",
+    "ja": "[DataLens 案内] 直前の回答の {v} は、照会結果にない数値です。照会結果の値をそのまま写して、回答全体を書き直してください。試行と成功の差は "
+          "failures の値を使い、今日は {today} なので年はそれに合わせます。必要な値が結果になければ照会してください。修正した旨は書かないでください。",
 }
 # 첫 빈 응답 뒤 다시 부를 때 붙이는 안내(2026-11-09). 전에는 **같은 입력**으로 다시 불러 같은 출력이 나왔다
 # (graphio 5번 · 토큰 149·145 · 청크 1 · 원문 0자 — Ollama 가 읽지 못한 도구 호출). 입력을 바꿔 다른 생성을 받는다
@@ -607,7 +695,7 @@ def _compact_schema_result(content: str, locale: str) -> str:
         return content
     if not isinstance(body, dict) or "action" not in body:
         return content
-    out: dict[str, Any] = {key: body[key] for key in ("ok", "action", "table", "partitioned", "error") if key in body}
+    out: dict[str, Any] = {key: body[key] for key in ("ok", "action", "table", "partitioned", "older_data", "error") if key in body}
     if isinstance(body.get("partition"), dict):
         out["partition"] = {key: body["partition"][key] for key in ("keys", "data_range", "max_range_days") if key in body["partition"]}
     if isinstance(body.get("columns"), list):
@@ -616,6 +704,18 @@ def _compact_schema_result(content: str, locale: str) -> str:
             else f"{column.get('table')}.{column.get('column') or column.get('name')}"
             for column in body["columns"] if isinstance(column, dict)
         ]
+        # 값의 이름은 다음 단계의 조건에 쓰인다 — 대표 이름만 남긴다(ADR-044)
+        labels = {column["name"]: {value: names[0] if isinstance(names, list) and names else names
+                                   for value, names in column["labels"].items()}
+                  for column in body["columns"]
+                  if isinstance(column, dict) and column.get("name") and isinstance(column.get("labels"), dict)}
+        if labels:
+            out["labels"] = labels
+        # 섞으면 안 되는 구분 열은 뜻과 평소 수준이 설명에 있다 — 답을 쓰는 단계까지 남긴다(ADR-045)
+        meanings = {column["name"]: str(column["comment"])[:600] for column in body["columns"]
+                    if isinstance(column, dict) and column.get("name") and column.get("separates") and column.get("comment")}
+        if meanings:
+            out["column_notes"] = meanings
     if isinstance(body.get("tables"), list):
         out["tables"] = [table.get("name") for table in body["tables"] if isinstance(table, dict)]
     out["note"] = _COMPACT_NOTE.get(locale, _COMPACT_NOTE["ko"])
@@ -751,8 +851,11 @@ class BoundedAgent:
         structured_retry_min_eval: int = 100,
         conversations: Any = None,
         tool_guide: ToolGuidePort | None = None,
+        explain_failure: bool = False,
     ) -> None:
         self._provider = provider
+        # True 면 끝내 조회하지 못한 턴을 오류 대신 사람이 읽을 답으로 끝낸다(ADR-045 · main 이 켠다)
+        self._explain_failure = explain_failure
         if tool_guide is None:
             # 주입이 없으면(시험·단독 실행) 이미지에 묶인 스냅샷만 쓴다 — QueryForge 에 묻지 않는다
             from datalens.infrastructure.tool_guide import QueryForgeToolGuide
@@ -856,6 +959,34 @@ class BoundedAgent:
         query_calls = 0
         partition_keys: dict[str, list[str]] = {}
         table_columns: dict[str, dict[str, None]] = {}  # 표 정의 순서를 지킨다(`select *` 펼치기)
+        # 질문과 조회의 어긋남(ADR-044) — 종류마다 한 턴에 한 번 되묻고, 그다음은 실행하되 결과 옆에 적는다
+        question = question_of(message)
+        labels: query_check.Labels = {}
+        separates: dict[str, dict[str, list[str]]] = {}
+        ratio_supported = "query" in tool_map and "ratio_pct" in json.dumps(tool_map["query"].input_schema)
+        asked_rank = query_check.asked_rank(question)
+        checked: dict[str, dict[str, Any]] = {}
+        grouped_results: list[dict[str, Any]] = []
+        table_retry: dict[str, Any] | None = None
+        # 답에 근거를 남긴다(ADR-046) — 순위의 기준 값 · 실제 조회 기간 · 질문이 콕 집은, 여기서 쓸 수 없는 표
+        today = datetime.now(ZoneInfo(self._timezone)).date()
+        query_schema = json.dumps(tool_map["query"].input_schema) if "query" in tool_map else ""
+        ranked: dict[str, Any] | None = None
+        rank_meaning = ""
+        rank_retry: dict[str, Any] | None = None
+        number_retry: dict[str, Any] | None = None
+        received = query_answer.whole_numbers([m.content for m in messages])
+        seen_years = query_answer.asked_years(question, today) | query_answer.years([m.content for m in messages if m.role == "user"])
+        windows: list[tuple[datetime, datetime]] = []
+        unusable: list[str] = []
+        older: set[str] = set()  # 더 오래된 행을 가졌다고 QueryForge 가 알려 준 표
+        read_older: set[str] = set()
+        if profile.mode != "evidence" and "schema" in tool_map:
+            for name, parts in query_answer.named_tables(question):
+                if not await self._any_table(parts, qf_session_id, deadline):
+                    unusable.append(name)
+            if unusable:
+                messages.append(ProviderMessage("user", query_answer.unusable_note(unusable, session.locale)))
 
         try:
             while True:
@@ -1024,6 +1155,50 @@ class BoundedAgent:
                                            "tool_calls": tool_count})
                         messages.append(ProviderMessage("user", _NO_QUERY_RETRY.get(session.locale, _NO_QUERY_RETRY["ko"])))
                         continue
+                    swapped: list[dict[str, Any]] = []
+                    if grouped_results:
+                        try:
+                            swapped = query_check.swapped_rows(answer, grouped_results)
+                        except Exception:  # noqa: BLE001 — 검사는 보조다. 실패해도 답을 버리지 않는다
+                            LOG.warning("answer_table_check_failed", exc_info=True)
+                    if swapped:
+                        shown = json.dumps(swapped[:10], ensure_ascii=False, default=str)
+                        if table_retry is None:
+                            table_retry = {"step": tool_count + 1, "rows": len(swapped), "first_answer_head": answer[:300]}
+                            warnings.append({"code": "DATALENS_TABLE_MISMATCH_RETRY", "action": "regenerated_once",
+                                             "detail": "values in the answer were given under the wrong name; asked once to rewrite"})
+                            LOG.warning("agent_table_mismatch_retry", extra={
+                                "request_id": current_request_id(), "session_id": session.session_id, "rows": len(swapped)})
+                            messages.append(ProviderMessage(
+                                "user", _TABLE_RETRY.get(session.locale, _TABLE_RETRY["ko"]).format(rows=shown)))
+                            continue
+                        warnings.append({"code": "DATALENS_TABLE_MISMATCH", "action": "none",
+                                         "detail": f"values in the answer are still under the wrong name: {shown}"})
+                    if profile.mode != "evidence":
+                        wrong = ([] if number_retry is not None else
+                                 ([f"{n:,}" for n in query_answer.made_up(answer, received)] if query_calls else [])
+                                 + sorted(query_answer.years(answer) - seen_years))
+                        if wrong:
+                            number_retry = {"step": tool_count + 1, "values": wrong[:5], "first_answer_head": answer[:300]}
+                            warnings.append({"code": "DATALENS_WRONG_NUMBER_RETRY", "action": "regenerated_once",
+                                             "detail": "numbers in the answer were not in any query result; asked once to rewrite", "values": wrong[:5]})
+                            messages.append(ProviderMessage("user", _WRONG_NUMBER_RETRY.get(session.locale, _WRONG_NUMBER_RETRY["ko"]).format(
+                                v=", ".join(wrong[:5]), today=today.isoformat())))
+                            continue
+                        absent = query_answer.missing_rank_values(answer, ranked)
+                        if absent and rank_retry is None:
+                            rank_retry = {"step": tool_count + 1, "rows": len(absent), "first_answer_head": answer[:300]}
+                            warnings.append({"code": "DATALENS_RANK_VALUE_RETRY", "action": "regenerated_once",
+                                             "detail": "the value that decides the ranking was missing; asked once to rewrite"})
+                            messages.append(ProviderMessage("user", _RANK_VALUE_RETRY.get(session.locale, _RANK_VALUE_RETRY["ko"]).format(
+                                rows=json.dumps(absent[:10], ensure_ascii=False, default=str), name=ranked["alias"], meaning=rank_meaning)))
+                            continue
+                        if absent:
+                            answer += _RANK_VALUE_LINE.get(session.locale, _RANK_VALUE_LINE["ko"]).format(
+                                rows=" / ".join(", ".join(f"{k} {v}" for k, v in row.items()) for row in absent[:10]))
+                        answer = query_answer.true_period(answer, windows)
+                        answer = query_answer.say_older(answer, read_older, session.locale)
+                        answer = query_answer.say_unusable(answer, unusable, active_table if query_calls else None, session.locale)
                     updated = self._updated_session(
                         session,
                         message,
@@ -1068,6 +1243,10 @@ class BoundedAgent:
                             **({"unbacked_retry": unbacked_retry} if unbacked_retry else {}),
                             **({"no_query_retry": no_query_retry} if no_query_retry else {}),
                             **({"structured_retry": structured_retry} if structured_retry else {}),
+                            **({"query_check": checked} if checked else {}),
+                            **({"table_retry": table_retry} if table_retry else {}),
+                            **({"rank_retry": rank_retry} if rank_retry else {}),
+                            **({"number_retry": number_retry} if number_retry else {}),
                         },
                     )
 
@@ -1091,7 +1270,27 @@ class BoundedAgent:
                     fixes: list[str] = []
                     if call.name == "query":
                         # 뜻이 같은 모양 고침만 한다(query_args 머리말). 고친 인자가 검증·호출·계보에 쓰인다.
-                        arguments, fixes = query_args.normalize(arguments, partition_keys, table_columns)
+                        arguments, fixes = query_args.normalize(
+                            arguments, partition_keys, table_columns, asked_rank[0] if asked_rank else "desc")
+                        split_by = None
+                        try:
+                            fixes += query_check.fix_values(arguments, labels)
+                            fixes += filter(None, (query_answer.fix_year(question, arguments, today),
+                                                   query_answer.fix_rank(question, arguments, separates, query_schema),
+                                                   query_answer.fix_minimum(question, arguments, separates),
+                                                   query_check.narrow_buckets(question, arguments)))
+                            # 질문이 말한 종류가 하나이고 조회가 그 열에 아무 조건도 두지 않았으면 되묻지 않고 넣는다 —
+                            # 답이 하나로 정해지는데 되묻기 한 번이 30~60초였다(ADR-046)
+                            fixes += filter(None, (query_check.narrow_kinds(question, arguments, labels),))
+                            if query_check.label_problem(question, arguments, labels):
+                                fixes += filter(None, (query_check.fix_label(question, arguments, labels),))
+                            trimmed = query_check.trim_end(question, arguments)
+                            split_by = query_check.split_kinds(question, arguments, labels, separates)
+                            fixes += [trimmed] if trimmed else []
+                            if split_by:
+                                fixes.append(f"group_by: 질문이 {split_by} 를 정하지 않아 값마다 나눔")
+                        except Exception:  # noqa: BLE001 — 보조다. 실패해도 조회를 막지 않는다
+                            LOG.warning("query_adjust_failed", exc_info=True)
                         if fixes:
                             step["normalized"] = list(fixes)
                             LOG.info(
@@ -1135,6 +1334,44 @@ class BoundedAgent:
                         messages.append(recovery)
                         should_retry = True
                         break
+                    mismatches: dict[str, str] = {}
+                    if call.name == "query" and profile.mode != "evidence":
+                        try:
+                            mismatches = query_check.problems(question, arguments, labels, ratio_supported)
+                        except Exception:  # noqa: BLE001 — 검사는 보조다. 실패해도 조회를 막지 않는다
+                            LOG.warning("query_check_failed", exc_info=True)
+                    fresh = {kind: text for kind, text in mismatches.items() if kind not in checked}
+                    if fresh and tool_count < self._max_tool_calls:
+                        # 실행하면 오류 없이 틀린 값이 온다 — 실행하지 않고 고칠 말을 준다. 복구 예산은 쓰지 않는다:
+                        # 종류마다 한 번뿐이라 끝없이 돌지 않는다
+                        detail = " / ".join(fresh.values())
+                        for kind, text in fresh.items():
+                            checked[kind] = {"step": tool_count, "detail": text}
+                        self._log_tool_call(session, tool_count, call.name, arguments, False, 0, True,
+                                            code="QUERY_QUESTION_MISMATCH", details={"reason": ",".join(fresh)})
+                        warnings.append({"code": "DATALENS_QUERY_MISMATCH_RETRY", "action": "asked_to_fix_query",
+                                         "detail": detail, "kinds": list(fresh)})
+                        if event_sink is not None:
+                            await event_sink(
+                                "tool_call",
+                                {
+                                    "index": tool_count, "tool": call.name, "status": "rejected",
+                                    "elapsed_ms": 0, "intent": intent,
+                                    "error": {"code": "QUERY_QUESTION_MISMATCH", "detail": detail},
+                                    "recovery": self._recovery_state(recovery_count, True),
+                                },
+                            )
+                        messages.append(self._recovery_message(call.name, "QUERY_QUESTION_MISMATCH", detail))
+                        should_retry = True
+                        break
+                    # 고칠 말을 줬는데도 그대로다 — 틀린 조회를 주의만 붙여 실행하면 모델이 같은 것을 다섯 번 되풀이했다.
+                    # 뜻이 하나로 정해지는 것(질문의 시각 · 질문이 말한 값 하나)은 맞춰서 실행한다
+                    for kind, repair in (("period", lambda: query_check.fix_period(question, arguments)),
+                                         ("label", lambda: query_check.fix_label(question, arguments, labels))):
+                        repaired = repair() if kind in mismatches else None
+                        if repaired:
+                            fixes.append(repaired)
+                            mismatches.pop(kind)
                     tool_arguments = self._bounded_arguments(call.name, arguments)
                     tool_started = time.monotonic()
                     try:
@@ -1144,6 +1381,20 @@ class BoundedAgent:
                             application_session_id=qf_session_id,
                             timeout_seconds=self._remaining(deadline),
                         )
+                        moved = query_answer.on_older_table(tool_arguments, result) if call.name == "query" else None
+                        if moved:
+                            # 보유 구간보다 앞이다 — QueryForge 가 알려 준 과거 표에서 같은 조건으로 바로 다시 묻는다(ADR-046)
+                            first_table, tool_arguments = tool_arguments["source"]["table"], moved
+                            older.add(moved["source"]["table"])
+                            query_answer.share_kinds(first_table, {moved["source"]["table"]}, labels, separates, partition_keys)
+                            fixes.append(f"source: {first_table} 에는 없는 기간이라 과거 표 {moved['source']['table']} 에서 조회함")
+                            result = await self._queryforge.call_tool(
+                                call.name, tool_arguments, application_session_id=result.application_session_id or qf_session_id,
+                                timeout_seconds=self._remaining(deadline))
+                            if not result.ok and result.error is not None and result.error.safe_metadata.get("reason") == "outside_loaded_partition_range":
+                                result = replace(result, error=replace(result.error, hint=(
+                                    f"{first_table} 에도, 과거 표 {moved['source']['table']} 에도 이 기간의 자료가 없다. 두 표를 다 찾아봤고 없다고 답한다. "
+                                    + (result.error.hint or ""))))
                     except TimeoutError as exc:
                         raise AgentTimeoutError("QueryForge call deadline exceeded") from exc
                     except QueryForgeUnavailable as exc:
@@ -1160,6 +1411,13 @@ class BoundedAgent:
                         structured_retry[key] = int(structured_retry.get(key) or 0) + 1
                     if not result.ok:
                         failure = self._failure_of(result)
+                        older |= query_answer.older_table(failure.safe_metadata)
+                        query_answer.share_kinds((tool_arguments.get("source") or {}).get("table") if isinstance(tool_arguments.get("source"), dict) else None,
+                                                 query_answer.older_table(failure.safe_metadata), labels, separates, partition_keys)
+                        if call.name == "query" and isinstance(failure.safe_metadata.get("values"), dict):
+                            # schema 를 거치지 않은 조회라도 거절문이 알려 준 값 이름으로 다음 조회를 확인한다
+                            query_check.learn_labels(labels, (tool_arguments.get("source") or {}).get("table"), [
+                                {"name": failure.safe_metadata.get("column"), "labels": failure.safe_metadata["values"]}])
                         step["upstream_code"] = failure.code
                         step["detail"] = failure.hint or failure.message
                         will_recover = self._recoverable(failure) and recovery_count < self._recovery_budget
@@ -1193,16 +1451,23 @@ class BoundedAgent:
                     self._log_tool_call(session, tool_count, call.name, tool_arguments, True, elapsed_ms, False)
                     step.clear()
                     plan.append({"tool": call.name, "intent": deepcopy(intent)})
-                    bounded = self._bounded_tool_result(result)
+                    bounded = self._bounded_tool_result(result, self._preview_limit(call.name, tool_arguments))
                     if call.name == "query":
                         # 근거 수집 **앞**에 붙인다 — 계산해 준 비율은 답에 써도 되는 근거다
                         ratios = _ratios(tool_arguments, bounded)
                         if ratios:
                             bounded["ratios"] = ratios
+                        failed = query_answer.failures(tool_arguments, bounded)
+                        if failed:
+                            bounded["failures"] = failed
+                        if split_by:
+                            bounded["kinds"] = query_check.kind_totals(tool_arguments, bounded, split_by, labels)
                     collect_facts(
                         {key: value for key, value in bounded.items() if key not in _NON_FACT_KEYS},
                         facts,
                     )
+                    received |= query_answer.whole_numbers(bounded)
+                    seen_years |= query_answer.years(bounded)
                     if fixes:
                         # 근거 수집 뒤에 붙인다 — 고친 자리의 색인 숫자가 근거로 잡히면 안 된다.
                         # 모델에 알려 다음 호출부터 바른 모양을 쓰게 한다.
@@ -1222,10 +1487,38 @@ class BoundedAgent:
                             meaning = []
                         if meaning:
                             bounded["aggregation_meaning"] = meaning
+                        if split_by:
+                            bounded["kinds_note"] = (
+                                f"질문이 {split_by} 를 정하지 않아 값마다 나눠 조회했다. 종류마다 이름과 값을 답하고, 건수의 합계는 "
+                                "total_of_all_rows 를 쓴다. 비율은 ratios 의 값을 그대로 옮기고, 종류마다 뜻이 달라 합쳐서 내지 않는다. 시도가 0 인 종류는 "
+                                "한 줄로 묶는다. 열 설명에 평소에도 값이 낮다고 적힌 종류는 그 까닭을 한마디 붙인다")
                         # 사건을 보며 한 조회가 사건 범위로 걸러졌나 — 아니면 결과 옆에 적는다(근거 수집 뒤)
                         note = _scope_note(message, tool_arguments, self._timezone)
                         if note:
                             bounded["scope_note"] = note
+                        if mismatches:
+                            # 한 번 되물었는데도 그대로다 — 결과를 주되 질문의 답이 아닐 수 있음을 함께 준다
+                            bounded["check_note"] = "이 결과는 질문과 어긋난다: " + " / ".join(mismatches.values())
+                            warnings.append({"code": "DATALENS_QUERY_MISMATCH", "action": "answered_with_note",
+                                             "detail": bounded["check_note"], "kinds": list(mismatches)})
+                        empty = query_answer.empty_note(tool_arguments, bounded, labels)
+                        if empty:
+                            bounded["empty_note"] = empty
+                        else:
+                            read = query_answer.window(tool_arguments)
+                            windows += [read] if read else []
+                            read_older |= {str((tool_arguments.get("source") or {}).get("table"))} & older
+                            ordered = query_answer.ranked_rows(question, tool_arguments, bounded)
+                            if ordered:
+                                ranked = ordered
+                                rank_meaning = next((line.split(" = ", 1)[-1] for line in meaning if line.startswith(f"{ordered['alias']} = ")), "")
+                                if isinstance(bounded.get("warnings"), list) and bounded.get("row_count") == tool_arguments.get("limit"):
+                                    # 「상위 N」은 N 줄에서 자르라고 한 것이다 — 더 있다는 경고를 보고 같은 조회를 되풀이했다
+                                    bounded["warnings"] = [w for w in bounded["warnings"] if w.get("code") != "RESULT_TRUNCATED"]
+                                bounded["ranked_by"] = f"{ordered['alias']} 이 순위의 기준이다 — 답에 말하는 대상마다 이 값을 함께 적는다"
+                        grouped = query_check.result_rows(tool_arguments, bounded)
+                        if grouped:
+                            grouped_results.append(grouped)
                     if event_sink is not None:
                         await event_sink(
                             "tool_call",
@@ -1253,6 +1546,11 @@ class BoundedAgent:
                         pkeys = bounded["partition"].get("keys")
                         if isinstance(pkeys, list):
                             partition_keys[str(bounded["table"])] = [str(k) for k in pkeys]
+                    if call.name == "schema":
+                        older |= query_answer.older_table(bounded)
+                        query_check.learn_labels(labels, bounded.get("table"), bounded.get("columns"))
+                        query_check.learn_separates(separates, bounded.get("table"), bounded.get("columns"))
+                        query_answer.share_kinds(bounded.get("table"), query_answer.older_table(bounded), labels, separates, partition_keys)
                     if call.name == "schema" and bounded.get("table") and isinstance(bounded.get("columns"), list):
                         names = dict.fromkeys(str(c["name"]) for c in bounded["columns"] if isinstance(c, dict) and c.get("name"))
                         if names:
@@ -1272,8 +1570,39 @@ class BoundedAgent:
             exc.datasets = tuple(datasets.values())
             exc.warnings = tuple(warnings)
             exc.failed_step = dict(step) or None
+            if (self._explain_failure and profile.mode != "evidence" and tool_count
+                    and isinstance(exc, (AgentQueryRejected, AgentLimitError, AgentTimeoutError))):
+                # 오류 원문(코드·열 이름)이 그대로 화면에 나갔다 — 무엇을 못 했는지 말로 답한다. 까닭은 경고·로그에 남긴다
+                answer = _failed_answer(exc, step, session.locale)
+                warnings.append({"code": "DATALENS_QUERY_GAVE_UP", "action": "explained_failure",
+                                 "detail": f"{type(exc).__name__}: {step.get('upstream_code') or exc}", "failed_step": deepcopy(step)})
+                LOG.warning("agent_query_gave_up", extra={
+                    "request_id": current_request_id(), "session_id": session.session_id, "step": tool_count,
+                    "error_code": step.get("upstream_code"), "tool_calls": tool_count})
+                return AgentResult(
+                    answer=answer, datasets=tuple(datasets.values()), warnings=tuple(warnings), tool_calls=tool_count,
+                    recovery_count=exc.recovery_count,
+                    updated_session=self._updated_session(session, message, answer, qf_session_id, tuple(lineage.values()),
+                                                          active_table, active_period, tuple(expanded)),
+                    context=worst_usage.public() if worst_usage else None, profile=sent,
+                    trace={"messages": list(messages), "tools": sent_tools, "base_len": base_len, "usage": worst_usage,
+                           "stop_reason": "failed", **({"query_check": checked} if checked else {})},
+                )
             raise
 
+
+    async def _any_table(self, names: tuple[str, ...], qf_session_id: str | None, deadline: float) -> bool:
+        """질문이 말한 이름 가운데 조회할 수 있는 표가 있나. 확인하지 못했으면 있다고 본다 — 틀린 「쓸 수 없다」가 더 나쁘다."""
+        for name in names:
+            try:
+                result = await self._queryforge.call_tool(
+                    "schema", {"action": "describe_table", "table": name}, application_session_id=qf_session_id,
+                    timeout_seconds=min(5.0, self._remaining(deadline)))
+            except (TimeoutError, QueryForgeUnavailable):
+                return True
+            if result.ok or result.error is None or result.error.code not in ("UNKNOWN_TABLE", "TABLE_NOT_ALLOWED"):
+                return True
+        return False
 
     @staticmethod
     def _log_tool_call(
@@ -1545,12 +1874,16 @@ class BoundedAgent:
             tool_name=tool_name,
         )
 
-    def _bounded_tool_result(self, result: QueryForgeResult) -> dict[str, Any]:
+    def _preview_limit(self, tool_name: str, arguments: Any) -> int:
+        grouped = tool_name == "query" and isinstance(arguments, dict) and arguments.get("aggregations") and arguments.get("group_by")
+        return max(self._preview_rows, GROUPED_PREVIEW_ROWS) if grouped else self._preview_rows
+
+    def _bounded_tool_result(self, result: QueryForgeResult, rows: int | None = None) -> dict[str, Any]:
         allowed = {
             "ok", "action", "tables", "table", "columns", "relationships", "dataset_id",
             "row_count", "preview", "summary", "statistics", "warnings", "truncated",
             # query.partition_scope를 만들려면 반드시 필요한 필드들. 빼면 모델이 파티션 키를 추측한다.
-            "partitioned", "partition", "primary_key", "comment", "entity_labels",
+            "partitioned", "partition", "primary_key", "comment", "entity_labels", "older_data",
             "parent_dataset_id",
             # QueryForge가 "showing 20 of 1000 rows"처럼 preview가 전부인지 일부인지 한 줄로 알린다.
             # 이 한 줄이 없으면 모델은 받은 몇 행을 전체 결과로 오인한다.
@@ -1560,7 +1893,7 @@ class BoundedAgent:
         }
         bounded = {key: deepcopy(value) for key, value in result.payload.items() if key in allowed}
         if isinstance(bounded.get("preview"), list):
-            bounded["preview"] = bounded["preview"][: self._preview_rows]
+            bounded["preview"] = bounded["preview"][: rows or self._preview_rows]
         # 목록을 말없이 자르면 모델은 전부 봤다고 착각한다. 찾던 컬럼이 잘려나간 뒤에도
         # 같은 자리를 계속 뒤지게 되므로, 잘랐다는 사실과 좁히는 방법을 함께 알린다.
         notices: list[dict[str, Any]] = []
@@ -1588,8 +1921,9 @@ class BoundedAgent:
         # Session identity is owned by DataLens, never by model-generated arguments.
         bounded.pop("session_id", None)
         if tool_name in {"query", "transform"}:
-            requested = bounded.get("preview_rows", self._preview_rows)
-            bounded["preview_rows"] = min(requested, self._preview_rows)
+            limit = self._preview_limit(tool_name, bounded)
+            # 묶음 집계는 모델이 적게 달라고 해도 상한까지 받는다 — 일부 줄만 보고 전체를 말하지 않게
+            bounded["preview_rows"] = limit if limit > self._preview_rows else min(bounded.get("preview_rows", limit), limit)
         return bounded
 
     @staticmethod

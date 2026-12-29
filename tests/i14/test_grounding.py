@@ -224,7 +224,7 @@ async def test_grd_ac2_tool_result_numbers_reach_the_fact_set() -> None:
 
 @pytest.mark.anyio
 async def test_grd_ac1_fabricated_number_surfaces_in_metadata() -> None:
-    provider = FakeProvider([query_call(), AssistantTurn("총 사용량은 88888입니다", (), "stop")])
+    provider = FakeProvider([query_call(), AssistantTurn("총 사용량은 88888입니다", (), "stop"), AssistantTurn("총 사용량은 88888입니다", (), "stop")])
     agent = BoundedAgent(provider, FakeQueryForge([pgw_result()]), max_tool_calls=3, recovery_budget=1)
     result = await agent.run(InMemorySessionStore(60).create(), "PGW별 사용량", time.monotonic() + 2)
     assert [item["value"] for item in result.grounding["ungrounded"]] == ["88888"]
@@ -232,8 +232,9 @@ async def test_grd_ac1_fabricated_number_surfaces_in_metadata() -> None:
 
 @pytest.mark.anyio
 async def test_grd_ac5_answer_is_never_modified() -> None:
+    # 한 번 다시 묻고(ADR-046) 모델이 같은 답을 내면 코드가 고치지 않고 그대로 낸다
     answer = "근거 없는 수치 77777이 들어간 답변"
-    provider = FakeProvider([query_call(), AssistantTurn(answer, (), "stop")])
+    provider = FakeProvider([query_call(), AssistantTurn(answer, (), "stop"), AssistantTurn(answer, (), "stop")])
     agent = BoundedAgent(provider, FakeQueryForge([pgw_result()]), max_tool_calls=3, recovery_budget=1)
     result = await agent.run(InMemorySessionStore(60).create(), "질문", time.monotonic() + 2)
     assert result.answer == answer

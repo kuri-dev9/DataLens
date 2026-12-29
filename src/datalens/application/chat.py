@@ -358,6 +358,9 @@ class ChatApplicationService:
                     **({"empty_outputs": raw["empty_outputs"]} if raw.get("empty_outputs") else {}),
                     # 도구 0회 답의 근거 없는 수치로 한 번 다시 생성했다(첫 답 앞부분 · 걸린 수치)
                     **({"unbacked_retry": raw["unbacked_retry"]} if raw.get("unbacked_retry") else {}),
+                    # 질문과 어긋나 되물은 조회 · 표의 칸이 바뀌어 다시 쓴 답(ADR-044)
+                    **({"query_check": raw["query_check"]} if raw.get("query_check") else {}),
+                    **({"table_retry": raw["table_retry"]} if raw.get("table_retry") else {}),
                 },
                 "settings": row["settings"],
             }

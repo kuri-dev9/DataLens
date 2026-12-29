@@ -69,6 +69,7 @@ def create_app():
         runtime=runtime,
         structured_retry_min_eval=settings.agent_structured_retry_min_eval,
         conversations=conversations,
+        explain_failure=True,
         tool_guide=QueryForgeToolGuide(
             settings.queryforge_data_url(),
             settings.queryforge_api_key.get_secret_value(),
