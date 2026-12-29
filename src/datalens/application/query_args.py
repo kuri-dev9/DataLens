@@ -33,6 +33,7 @@ QueryForge 가 실행 단계에서 거절한 경우(`INVALID_QUERY_SPEC` · `det
 
 from __future__ import annotations
 
+import json
 import re
 from copy import deepcopy
 from typing import Any
@@ -55,7 +56,8 @@ _SHAPES: dict[str, str] = {
     "aggregations": (
         'aggregations 는 [{"function":"count","alias":"n"},{"function":"sum","column":"C","alias":"s"}] 모양이다. '
         "alias 는 반드시 준다. 비율(성공률 등)은 도구가 받으면 "
-        '{"function":"ratio_pct","numerator":"S","denominator":"A","alias":"R"} 로 만든다'
+        '{"function":"ratio_pct","numerator":"S","denominator":"A","alias":"R"} 로 만든다. 열 자리에는 열 이름 하나만 적는다 — '
+        '두 합계의 차(A - B)는 {"function":"sum","column":"A","minus":"B","alias":"D"}, 뺀 값의 비율은 ratio_pct 에 "numerator_minus":"B" 를 더한다'
     ),
     "order_by": 'order_by 는 [{"column":"열 또는 집계 alias","direction":"asc|desc"}] 이다. 가장 낮은 것은 asc, 가장 높은 것은 desc',
     "select": (
@@ -105,6 +107,10 @@ def normalize(
         notes.append(f"partition_scope/column: 빠짐 → 표 {table} 의 파티션 키 {keys[0]}")
 
     word = "오름차순" if rank == "asc" else "내림차순"
+    _fix_condition_words(fixed, (table_columns or {}).get(str(table)) if table else None, notes)
+    _fix_scope_in_filters(fixed, keys, notes)
+    _fix_differences(fixed, notes)
+    _fix_plain_groups(fixed, (table_columns or {}).get(str(table)) if table else None, notes)
     _fix_sql_shapes(fixed, notes, rank)
     _fix_bucket_alias(fixed, keys, (table_columns or {}).get(str(table)) if table else None, notes)
     _fix_raw_rows(fixed, table_columns or {}, notes)
@@ -185,6 +191,185 @@ def normalize(
 
 _SQL_AGGREGATE = re.compile(r"^\s*(sum|count|mean|avg|min|max|stddev|variance)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*|\*)\s*\)\s*(?:as\s+([A-Za-z_][A-Za-z0-9_]*))?\s*$", re.I)
 _RANGE_OPERATORS = {"between"}
+
+_NAME = r"((?:[A-Za-z_]\w*\.)?[A-Za-z_]\w*)"
+#: 두 합계의 차 — `A - B` · `t.A - t.B` · `SUM(A) - SUM(B)` · `SUM(A - B)`. 셋 이상이나 다른 셈은 읽지 않는다
+_DIFFERENCES = (re.compile(rf"^\s*{_NAME}\s*[-−]\s*{_NAME}\s*(?:as\s+(\w+)\s*)?$", re.I),
+                re.compile(rf"^\s*sum\s*\(\s*{_NAME}\s*\)\s*[-−]\s*sum\s*\(\s*{_NAME}\s*\)\s*(?:as\s+(\w+)\s*)?$", re.I),
+                re.compile(rf"^\s*sum\s*\(\s*{_NAME}\s*[-−]\s*{_NAME}\s*\)\s*(?:as\s+(\w+)\s*)?$", re.I))
+
+
+def _difference(text: Any) -> tuple[str, str, str | None] | None:
+    for pattern in _DIFFERENCES if isinstance(text, str) else ():
+        match = pattern.match(text)
+        if match:
+            return match.group(1), match.group(2), match.group(3)
+    return None
+
+
+def _fix_differences(fixed: dict[str, Any], notes: list[str]) -> None:
+    """열 자리에 적은 뺄셈을 `minus` 로 — 도구가 받는 셈은 그 모양 하나인데, 식을 그대로 적어 거절되기를 되풀이했다.
+
+    합계의 차만이다. 평균·최댓값의 차는 줄마다 뺀 것과 뜻이 달라 두고 거절에 맡긴다."""
+    def name(column: str) -> str:
+        return column if fixed.get("joins") else column.rsplit(".", 1)[-1]
+
+    aggregations = fixed.get("aggregations")
+    written: dict[tuple[str, str], str] = {}
+    for index, item in enumerate(aggregations if isinstance(aggregations, list) else ()):
+        if not isinstance(item, dict):
+            continue
+        for key, minus in (("column", "minus"), ("numerator", "numerator_minus")):
+            found = _difference(item.get(key))
+            if found is None or item.get(minus) or (key == "column" and str(item.get("function") or "sum").lower() != "sum"):
+                continue
+            text = item[key]
+            item[key], item[minus] = name(found[0]), name(found[1])
+            if key == "column":
+                item["function"] = "sum"
+                item.setdefault("alias", found[2] or f"{item[key]}_MINUS_{item[minus]}")
+                written[(item[key], item[minus])] = item["alias"]
+            notes.append(f"aggregations/{index}/{key}: {text!r} → {key} {item[key]} · {minus} {item[minus]}")
+    select = fixed.get("select")
+    if isinstance(select, list):
+        kept = []
+        for item in select:
+            text = item.get("column") if isinstance(item, dict) else item
+            found = _difference(text)
+            if found is None or "sum" not in str(text).lower():
+                kept.append(item)
+                continue
+            alias = found[2] or (item.get("alias") if isinstance(item, dict) else None) or f"{name(found[0])}_MINUS_{name(found[1])}"
+            fixed["aggregations"] = [*(fixed.get("aggregations") or ()),
+                                     {"function": "sum", "column": name(found[0]), "minus": name(found[1]), "alias": alias}]
+            written[(name(found[0]), name(found[1]))] = alias
+            notes.append(f"select: {text!r} → aggregations 의 minus")
+        if len(kept) != len(select):
+            fixed["select"] = kept
+            if not kept:
+                fixed.pop("select")
+    for item in fixed.get("order_by") if isinstance(fixed.get("order_by"), list) else ():
+        found = _difference(item.get("column")) if isinstance(item, dict) else None
+        if found and (name(found[0]), name(found[1])) in written:
+            item["column"] = written[(name(found[0]), name(found[1]))]
+
+
+_NOT_EACH = r"(?<!특)(?<!식)(?<!구)(?<!차)(?<!이)"
+_EACH = re.compile(rf"[가-힣A-Za-z)\]]{_NOT_EACH}별(?=로|\s|[,.·의은는을이?]|$)|마다|각각|ごと|(?<![特識区個])別(?=[にの、,\s]|$)|それぞれ|\bper\b|\beach\b", re.I)
+
+
+def fix_selected(question: str, arguments: Any, partition_keys: dict[str, list[str]], ranked: bool) -> list[str]:
+    """묶는 열 없이 합계와 함께 고른 열 — 도구가 거절하고, 모델은 같은 조회를 그대로 되풀이했다.
+
+    질문이 「별 · 마다 · 순위」면 묶는 열이고, 아니면 한 줄짜리 합계라 뺀다. 뺀 것은 내역으로 결과에 남는다."""
+    if not isinstance(arguments, dict) or not arguments.get("aggregations") or arguments.get("group_by"):
+        return []
+    select = arguments.get("select")
+    names = [i.get("column") if isinstance(i, dict) else i for i in select] if isinstance(select, list) else []
+    if not names or not all(isinstance(n, str) and re.fullmatch(_NAME, n) for n in names):
+        return []
+    source = arguments.get("source")
+    keys = partition_keys.get(str(source.get("table"))) or [] if isinstance(source, dict) else []
+    scope = arguments.get("partition_scope")
+    times = {*keys, scope.get("column") if isinstance(scope, dict) else None}
+    grouped = [n for n in names if n.rsplit(".", 1)[-1] not in times]
+    if ranked or _EACH.search(question):
+        if len(grouped) != len(names):
+            return []  # 시각 열은 무엇으로 묶을지(시간 · 일) 질문을 읽어야 안다
+        arguments["group_by"] = list(dict.fromkeys(names))
+        return [f"group_by: 질문이 나눠서 묻는 {', '.join(names)} 로 묶음(select 에만 있었다)"]
+    arguments.pop("select")
+    order = arguments.get("order_by")
+    if isinstance(order, list):
+        order = [o for o in order if not (isinstance(o, dict) and o.get("column") in names)]
+        arguments["order_by"] = order
+        if not order:
+            arguments.pop("order_by")
+    return [f"select: {', '.join(names)} 는 묶는 열이 아니라 빼고 전체 합계로 조회함 — 나눠 보려면 group_by 에 넣는다"]
+
+
+def signature(arguments: Any) -> str:
+    return json.dumps(arguments, ensure_ascii=False, sort_keys=True, default=str)
+
+
+def sample(arguments: Any, columns: Any = None, keys: list[str] | None = None) -> dict[str, Any] | None:
+    """거절된 조회에서 받을 수 있는 조각만 모은 본보기. 모델이 적은 표 · 열 · 기간만 쓰고 새로 지어내지 않는다."""
+    fixed, _ = normalize(arguments)
+    if not isinstance(fixed, dict) or not isinstance(fixed.get("source"), dict) or not fixed["source"].get("table"):
+        return None
+    known = set(columns or ())
+
+    def usable(name: Any) -> bool:
+        return isinstance(name, str) and bool(re.fullmatch(_NAME, name)) and (not known or name.rsplit(".", 1)[-1] in known)
+
+    out: dict[str, Any] = {"source": {"table": fixed["source"]["table"]}}
+    scope = fixed.get("partition_scope")
+    if isinstance(scope, dict) and scope.get("from") and scope.get("to"):
+        out["partition_scope"] = {"kind": "time_range", "column": scope.get("column") or (keys or ["<partition.keys 의 시간 열>"])[0],
+                                  "from": scope["from"], "to": scope["to"]}
+    elif isinstance(scope, dict) and scope.get("kind") == "not_partitioned":
+        out["partition_scope"] = {"kind": "not_partitioned"}
+    aggregations = []
+    for item in fixed.get("aggregations") if isinstance(fixed.get("aggregations"), list) else ():
+        parts = [item[k] for k in ("column", "minus", "numerator", "numerator_minus", "denominator") if item.get(k)] if isinstance(item, dict) else []
+        if isinstance(item, dict) and item.get("function") and item.get("alias") and all(usable(p) for p in parts) and (parts or item["function"] == "count"):
+            aggregations.append({k: item[k] for k in ("function", "column", "minus", "numerator", "numerator_minus", "denominator", "alias") if item.get(k)})
+    names = [i.get("column") if isinstance(i, dict) else i for i in fixed.get("select") or () ] if isinstance(fixed.get("select"), list) else []
+    if aggregations:
+        out["aggregations"] = aggregations
+        group = [g for g in fixed.get("group_by") or () if usable(g) or (isinstance(g, dict) and g.get("bucket") and usable(g.get("column")))]
+        time = (out.get("partition_scope") or {}).get("column")
+        group += [n for n in names if usable(n) and n not in group and n != time]
+        if group:
+            out["group_by"] = group
+    elif [n for n in names if usable(n)]:
+        out["select"] = [{"column": n} for n in names if usable(n)]
+    else:
+        return None
+    filters = fixed.get("filters")
+    conditions = [c for c in filters.get("all") or () if isinstance(c, dict) and usable(c.get("column")) and c.get("operator")] if isinstance(filters, dict) else []
+    if conditions:
+        out["filters"] = {"all": conditions}
+    aliases = {a["alias"] for a in aggregations}
+    order = [o for o in fixed.get("order_by") or () if isinstance(o, dict) and o.get("column") in aliases] if isinstance(fixed.get("order_by"), list) else []
+    if order:
+        out["order_by"] = order
+    if isinstance(fixed.get("limit"), int):
+        out["limit"] = fixed["limit"]
+    return out if signature(out) != signature(arguments) else None
+
+
+def _fix_plain_groups(fixed: dict[str, Any], columns: Any, notes: list[str]) -> None:
+    """group_by 에 열 하나를 객체로 적은 것 → 열 이름 (ADR-049). 뜻이 하나뿐인 모양만 고친다.
+
+    · {"alias": C} — C 가 표의 열이거나 select 에 있는 열일 때
+    · {"column": C, "type": "GROUPING"} — 덧붙인 말이 시간 단위가 아닐 때
+    · {"column": C, "bucket": "hour"} — 표 정의에서 본 C 의 형식이 날짜·시각이 아닐 때(그런 묶음은 없다)
+    """
+    group_by, select = fixed.get("group_by"), fixed.get("select")
+    if not isinstance(group_by, list):
+        return
+    types = columns if isinstance(columns, dict) else {}
+    chosen = [c.get("column") if isinstance(c, dict) else c for c in select] if isinstance(select, list) else []
+    for index, item in enumerate(group_by):
+        if not isinstance(item, dict):
+            continue
+        name, extra = item.get("column"), {k: v for k, v in item.items() if k not in ("column", "alias")}
+        if name is None and set(item) == {"alias"} and (item["alias"] in types or item["alias"] in chosen):
+            name = item["alias"]
+        elif not isinstance(name, str):
+            continue
+        elif item.get("bucket"):
+            kind = str(types.get(name) or "").lower()
+            if not kind or kind.startswith(("date", "time")):
+                continue
+        elif not extra or not set(extra) <= {"type", "kind"} or any(not isinstance(v, str) or _unit_of(v) for v in extra.values()):
+            continue
+        group_by[index] = name
+        if name not in chosen:
+            fixed["select"] = [*(fixed["select"] if isinstance(fixed.get("select"), list) else []), {"column": name}]
+            chosen.append(name)
+        notes.append(f"group_by/{index}: {item} → 열 이름 {name}")
 
 
 def _fix_sql_shapes(fixed: dict[str, Any], notes: list[str], rank: str = "desc") -> None:
@@ -534,20 +719,148 @@ def _sql_time_bucket(text: str) -> dict[str, str] | None:
     return None
 
 
+#: 비교 말의 다른 표기 → QuerySpec 의 말 (ADR-050). 뜻이 하나뿐인 것만 둔다 — like · is · ~ 처럼 여럿으로 읽히는 말은 두고 거절에 맡긴다
+_OPERATOR_WORDS = {
+    **dict.fromkeys(("=", "==", "equal", "equals", "equal_to"), "eq"),
+    **dict.fromkeys(("!=", "<>", "≠", "neq", "not_equal", "not_equals", "not_equal_to"), "ne"),
+    **dict.fromkeys((">", "greater_than", "greater"), "gt"),
+    **dict.fromkeys((">=", "≥", "=>", "ge", "greater_than_or_equal", "greater_than_or_equal_to", "greater_than_or_equals", "greater_or_equal"), "gte"),
+    **dict.fromkeys(("<", "less_than", "less"), "lt"),
+    **dict.fromkeys(("<=", "≤", "=<", "le", "less_than_or_equal", "less_than_or_equal_to", "less_than_or_equals", "less_or_equal"), "lte"),
+    **dict.fromkeys(("nin", "notin"), "not_in"),
+    **dict.fromkeys(("isnull",), "is_null"), **dict.fromkeys(("isnotnull", "notnull", "not_null"), "is_not_null"),
+    **{word: word for word in ("eq", "ne", "gt", "gte", "lt", "lte", "in", "not_in", "is_null", "is_not_null", "between",
+                               "contains", "starts_with", "ends_with")},
+}
+#: 거름 묶음에서 열 이름이 아닌 말
+_FILTER_WORDS = {"all", "any", "any_groups", "and", "or", "not", "none", "column", "field", "operator", "op", "value", "values",
+                 "value_from", "value_to", "from", "to", "conditions", "filters", "where"}
+_DATE_LIKE = re.compile(r"^\s*(?:19|20)\d\d[-/.]\d{1,2}(?!\d)")
+_CLOCK = re.compile(r"\d\d:\d\d")
+
+
+def _operator_word(word: Any) -> str | None:
+    """비교 말 하나 → 받는 말. 모르면 None."""
+    if not isinstance(word, str):
+        return None
+    return _OPERATOR_WORDS.get(re.sub(r"[\s-]+", "_", word.strip().lower()).lstrip("$"))
+
+
+def _column_condition(column: str, value: Any) -> list[dict[str, Any]] | None:
+    """``{열: 값}`` 한 쌍을 조건으로. 뜻이 여럿이면 None — 날짜 하나는 그날인지 그 시각인지, 날짜 목록은 구간인지 각각인지 알 수 없다."""
+    def plain(item: Any) -> bool:
+        return isinstance(item, (str, int, float)) and not _DATE_LIKE.match(str(item))
+
+    if plain(value):
+        return [{"column": column, "operator": "eq", "value": value}]
+    if isinstance(value, list) and value and all(plain(item) for item in value):
+        return [{"column": column, "operator": "in", "values": list(value)}]
+    if isinstance(value, dict) and value:
+        if "operator" in value:
+            return [{"column": column, **value}]
+        words = [_operator_word(key) for key in value]
+        # {열: {"gte": a, "lt": b}} — 열쇠가 모두 두 값을 견주는 말일 때만
+        if all(word in ("eq", "ne", "gt", "gte", "lt", "lte") for word in words) and not any(isinstance(v, (dict, list)) or v is None for v in value.values()):
+            return [{"column": column, "operator": word, "value": v} for word, v in zip(words, value.values(), strict=True)]
+    return None
+
+
+def _fix_condition_words(fixed: dict[str, Any], columns: Any, notes: list[str]) -> None:
+    """거름 조건의 비교 말과 ``{열: 값}`` 모양을 받는 모양으로 (ADR-050). 하나라도 뜻이 분명하지 않으면 그 묶음은 그대로 둔다."""
+    known = {str(name) for name in columns} if columns else set()
+
+    def is_column(name: Any) -> bool:
+        return (isinstance(name, str) and re.fullmatch(_NAME, name) is not None and name.lower() not in _FILTER_WORDS
+                and (not known or "." in name or name in known))
+
+    def words(condition: Any, path: str) -> None:
+        if isinstance(condition, dict) and isinstance(condition.get("operator"), str):
+            word = _operator_word(condition["operator"])
+            if word and word != condition["operator"]:
+                notes.append(f"{path}/operator: {condition['operator']} → {word}")
+                condition["operator"] = word
+
+    filters = fixed.get("filters")
+    if isinstance(filters, dict) and not ("column" in filters and "operator" in filters):
+        names = [key for key in filters if key not in ("all", "any_groups")]
+        found = [_column_condition(key, filters[key]) if is_column(key) else None for key in names]
+        if names and all(found) and isinstance(filters.get("all", []), list):
+            filters = {**{key: value for key, value in filters.items() if key == "any_groups"},
+                       "all": [*filters.get("all", []), *(condition for group in found for condition in group or ())]}
+            fixed["filters"] = filters
+            notes.append(f"filters: {{열: 값}} → {{all: [조건]}} ({', '.join(names)})")
+    flat = (filters if isinstance(filters, list) else [filters] if isinstance(filters, dict) and "operator" in filters
+            else filters.get("all") if isinstance(filters, dict) else None)
+    for index, condition in enumerate(flat if isinstance(flat, list) else ()):
+        words(condition, f"filters/all/{index}")
+    groups = filters.get("any_groups") if isinstance(filters, dict) else None
+    for index, group in enumerate(groups if isinstance(groups, list) else ()):
+        for inner, condition in enumerate(group if isinstance(group, list) else ()):
+            words(condition, f"filters/any_groups/{index}/{inner}")
+    for index, item in enumerate(fixed.get("aggregations") or ()):
+        where = item.get("where") if isinstance(item, dict) else None
+        if isinstance(where, dict) and len(where) == 1:
+            (column, value), = where.items()
+            found_one = _column_condition(column, value) if is_column(column) else None
+            if found_one and len(found_one) == 1:
+                item["where"] = where = found_one[0]
+                notes.append(f"aggregations/{index}/where: {{열: 값}} → 조건")
+        words(where, f"aggregations/{index}/where")
+    for index, condition in enumerate(fixed["having"] if isinstance(fixed.get("having"), list) else ()):
+        words(condition, f"having/{index}")
+
+
+def _fix_scope_in_filters(fixed: dict[str, Any], keys: list[str] | None, notes: list[str]) -> None:
+    """partition_scope 없이 파티션 시간 열의 두 끝을 filters 에 적은 것 → time_range (ADR-050).
+
+    끝이 날짜뿐인 「이하」는 옮기지 않는다 — 거름에서는 그날 0시까지이고 범위에서는 그날 끝까지라 뜻이 달라진다."""
+    filters = fixed.get("filters")
+    conditions = filters if isinstance(filters, list) else filters.get("all") if isinstance(filters, dict) else None
+    if "partition_scope" in fixed or not isinstance(keys, list) or len(keys) != 1 or not isinstance(conditions, list) or fixed.get("joins"):
+        return
+    ends = [c for c in conditions if isinstance(c, dict) and str(c.get("column")).rsplit(".", 1)[-1] == keys[0]]
+    by_word = {c.get("operator"): c for c in ends}
+    if len(ends) == 1 and set(by_word) == {"between"}:
+        both = _range_condition(ends[0])
+        low, high, inclusive = both.get("value_from"), both.get("value_to"), True
+    elif len(ends) == 2 and set(by_word) in ({"gte", "lte"}, {"gte", "lt"}):
+        inclusive = "lte" in by_word
+        low, high = by_word["gte"].get("value"), by_word["lte" if inclusive else "lt"].get("value")
+    else:
+        return
+    if not all(isinstance(end, str) and _DATE_LIKE.match(end) for end in (low, high)) or (inclusive and not _CLOCK.search(str(high))):
+        return
+    fixed["partition_scope"] = {"kind": "time_range", "column": keys[0], "from": low, "to": high, "inclusive_end": inclusive}
+    rest = [c for c in conditions if not any(c is end for end in ends)]
+    if isinstance(filters, list):
+        fixed["filters"] = rest
+    else:
+        filters["all"] = rest
+    if not rest and (isinstance(filters, list) or not filters.get("any_groups")):
+        fixed.pop("filters")
+    notes.append(f"filters: {keys[0]} 의 두 끝 → partition_scope time_range")
+
+
 def _range_condition(condition: dict[str, Any]) -> dict[str, Any]:
-    """between 의 value [a, b] → value_from/value_to."""
+    """between 의 value [a, b] · {"from": a, "to": b} → value_from/value_to."""
     if condition.get("operator") in _RANGE_OPERATORS and "value_from" not in condition:
         value = condition.get("value")
         if isinstance(value, (list, tuple)) and len(value) == 2:
             rest = {key: item for key, item in condition.items() if key != "value"}
             return {**rest, "value_from": value[0], "value_to": value[1]}
+        for low, high in (("from", "to"), ("start", "end"), ("value_from", "value_to")):
+            if isinstance(value, dict) and set(value) == {low, high}:
+                return {**{key: item for key, item in condition.items() if key != "value"}, "value_from": value[low], "value_to": value[high]}
     return condition
 
 
 def _fix_conditions(conditions: list[Any], path: str, notes: list[str]) -> None:
     for index, condition in enumerate(conditions):
         if isinstance(condition, dict):
-            _fix_in(condition, f"{path}/{index}", notes)
+            conditions[index] = _range_condition(condition)
+            if conditions[index] is not condition:
+                notes.append(f"{path}/{index}: between 의 value → value_from · value_to")
+            _fix_in(conditions[index], f"{path}/{index}", notes)
 
 
 def _fix_in(condition: dict[str, Any], path: str, notes: list[str]) -> None:

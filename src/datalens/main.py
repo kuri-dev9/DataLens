@@ -68,6 +68,8 @@ def create_app():
         timezone=settings.timezone,
         runtime=runtime,
         structured_retry_min_eval=settings.agent_structured_retry_min_eval,
+        think_num_predict=settings.ollama_think_num_predict,
+        reply_reserve_seconds=settings.agent_reply_reserve_seconds,
         conversations=conversations,
         explain_failure=True,
         tool_guide=QueryForgeToolGuide(

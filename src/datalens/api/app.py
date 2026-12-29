@@ -10,7 +10,7 @@ import time
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Literal, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
@@ -85,6 +85,8 @@ class MessageRequest(BaseModel):
     # 화면에 보인 질문(ADR-041). 주면 대화 기록의 question 과 다음 턴 이력의 지난 질문으로 이 값을 쓴다.
     # 생략하면 graphio 표지(「[質問]」 등)로 찾는다 — 표지 찾기는 규칙 문장 속 표지에 속을 수 있다(2026-12-14 graphio)
     display_question: str | None = Field(default=None, min_length=1, max_length=DISPLAY_QUESTION_MAX_CHARS)
+    # 이 질문만 깊게 생각하게 할지(ADR-048). 생략하면 모드 설정 그대로다
+    think: StrictBool | None = None
 
 
 class RuntimeSettingsRequest(BaseModel):
@@ -530,6 +532,8 @@ def build_app(
             mode_kwargs["locale"] = turn_locale
         if parsed.display_question:
             mode_kwargs["display_question"] = parsed.display_question
+        if parsed.think is not None:
+            mode_kwargs["think"] = parsed.think
         if wants_sse(request):
             async def events() -> AsyncIterator[bytes]:
                 queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()

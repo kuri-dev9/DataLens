@@ -38,6 +38,9 @@ class TokenUsage:
     load_ms: int | None = None
     prompt_eval_ms: int | None = None
     eval_ms: int | None = None
+    # 생각의 분량만 센다 — 내용은 어디에도 남기지 않는다
+    thinking_chars: int = 0
+    thinking_ms: int = 0
 
     def timings(self) -> dict[str, int | None]:
         return {"load_ms": self.load_ms, "prompt_eval_ms": self.prompt_eval_ms, "eval_ms": self.eval_ms}

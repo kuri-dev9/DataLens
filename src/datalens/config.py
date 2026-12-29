@@ -53,6 +53,10 @@ class Settings(BaseSettings):
     ollama_idle_timeout_seconds: float = Field(120.0, gt=0)
     # 단일 생성의 토큰 상한. 반복 루프처럼 "살아있지만 끝나지 않는" 생성을 유일하게 끊는 장치다.
     ollama_num_predict: int = Field(2048, gt=0)
+    # 질문이 think 를 켰을 때만 쓰는 상한. 생각도 이 안에서 세므로 평소 상한으로는 본문이 나오기 전에 끊긴다.
+    ollama_think_num_predict: int = Field(8192, gt=0)
+    # 답을 고쳐 쓸 때 마감 앞에 남겨 두는 시간 — 부르는 쪽도 같은 시각에 끊는다(ADR-049)
+    agent_reply_reserve_seconds: float = Field(10.0, ge=0)
     # 생성 진행 중 progress 이벤트 발행 주기.
     llm_progress_interval_seconds: float = Field(15.0, gt=0)
     # preview 20행과 늘어난 시스템 프롬프트를 담을 수 있어야 한다.

@@ -31,6 +31,9 @@ _RATE = re.compile(r"률|[가-힣]율|퍼센트|率|割合|%|\brates?\b|\bratio\
 _COUNT = re.compile(r"시도|건수|횟수|인원|콜\s*수|試行|件数|回数|人数|呼数|attempts?|count", re.I)
 _GOOD = re.compile(r"성공|소통|成功|疎通|succ", re.I)
 _BAD = re.compile(r"실패|거절|절단|손실|오류|失敗|拒否|切断|損失|エラー|fail|reject|drop|loss|err|timeout", re.I)
+# 「나쁜 것」의 종류 — 절단은 붙은 콜이 끊긴 것이고 실패는 붙지 못한 것이다. 둘을 같은 순위로 보면 맞는 조회를 틀린 조회로 바꾼다
+_DROP = re.compile(r"절단|切断|drop", re.I)
+_FAIL = re.compile(r"실패|거절|失敗|拒否|fail|reject", re.I)
 _ALL_KINDS = re.compile(r"유형별|종류별|모든\s*유형|전체\s*유형|다른\s*유형|유형마다|種別ごと|種別別|全種別|すべての種別|by type|all types", re.I)
 _RATE_NAME = re.compile(r"rat(?:e|io)|pct|percent|률|율$|率", re.I)
 
@@ -177,6 +180,34 @@ def asked_hours(question: str) -> tuple[int, int, bool] | None:
         return None
     start, end, loose = spans.pop()
     return (start, end, loose) if 0 <= start < end <= 1440 else None
+
+
+def asked_spans(question: str) -> list[tuple[int, int]]:
+    """질문이 말한 서로 다른 시각 구간이 둘 이상이면 그 목록(분), 아니면 빈 목록."""
+    if _NOT_ONE_SPAN.search(question):
+        return []
+    spans, rest = set(), question
+    for pattern in _SPANS:
+        for m in pattern.finditer(rest):
+            h1, m1, _, h2, m2, band = m.groups()
+            spans.add((int(h1) * 60 + int(m1 or 0), int(h2) * 60 + int(m2 or 0) + (60 if band else 0)))
+        rest = pattern.sub(" ", rest)
+    spans |= {(int(m.group(1)) * 60, int(m.group(1)) * 60 + 60) for m in _HOUR.finditer(rest)}
+    good = sorted(s for s in spans if 0 <= s[0] < s[1] <= 1440)
+    return good if len(good) > 1 else []
+
+
+def unread_spans(question: str, windows: list[tuple[datetime, datetime]]) -> list[str]:
+    """질문이 말한 여러 구간 가운데 이번 턴에 한 번도 조회하지 않은 것."""
+    def read(first: int, last: int) -> bool:
+        for start, end in windows:
+            day = datetime(start.year, start.month, start.day)
+            while day <= end:
+                if start <= day + timedelta(minutes=first) and end >= day + timedelta(minutes=last) - timedelta(seconds=60):
+                    return True
+                day += timedelta(days=1)
+        return False
+    return [f"{a // 60:02d}:{a % 60:02d}~{b // 60:02d}:{b % 60:02d}" for a, b in asked_spans(question) if not read(a, b)]
 
 
 def _moment(text: Any) -> datetime | None:
@@ -335,6 +366,35 @@ def split_kinds(question: str, arguments: Any, labels: Labels, separates: dict[s
     return column
 
 
+def split_groups(question: str, arguments: Any, labels: Labels, separates: dict[str, dict[str, list[str]]]) -> str | None:
+    """다른 열로 묶은 조회가 종류를 섞어 비율이나 여러 합계를 내면 종류도 묶음에 더한다 (ADR-049).
+
+    QueryForge 는 이 모양을 반드시 거절하고, 모델은 한 번 더 불려 와 같은 것을 했다. 순위나 줄 수 제한이 있으면 두고 거절에 맡긴다 —
+    줄이 늘면 「상위 N」의 뜻이 달라진다. 「모든 종류 합계」 행이 따로 있는 표도 둔다."""
+    if not isinstance(arguments, dict) or arguments.get("limit") or arguments.get("joins") or asked_rank(question) or _rank_words(question):
+        return None
+    source, group_by = arguments.get("source"), arguments.get("group_by")
+    table = str(source.get("table")) if isinstance(source, dict) else ""
+    if not isinstance(group_by, list) or not any(isinstance(g, str) for g in group_by):
+        return None
+    totals = [a for a in _aggregations(arguments) if a.get("function") in ("sum", "mean", "ratio_pct") and not a.get("where")]
+    parts = [(a["function"], {_leaf(a.get(k)) for k in ("column", "minus", "numerator", "numerator_minus", "denominator") if a.get(k)}) for a in totals]
+    opened = []
+    for column, measures in separates.get(table, {}).items():
+        mixed = [(function, used & set(measures)) for function, used in parts if used & set(measures)]
+        if _picked(arguments, column) == set() and mixed and (any(f == "ratio_pct" for f, _ in mixed) or len(set().union(*(u for _, u in mixed))) > 1):
+            opened.append(column)
+    values = labels.get(table, {}).get(opened[0], {}) if len(opened) == 1 else {}
+    if len(opened) != 1 or named_values(question, values) or any(_TOTAL_NAME.search(n) for names in values.values() for n in names):
+        return None
+    column = opened[0]
+    arguments["group_by"] = [*group_by, column]
+    select = arguments.get("select") if isinstance(arguments.get("select"), list) else []
+    if not any(_leaf(c.get("column") if isinstance(c, dict) else c) == column for c in select):
+        arguments["select"] = [*select, {"column": column}]
+    return f"group_by: {column} 를 섞은 합계는 뜻이 없어 값마다 나눔"
+
+
 def kind_totals(arguments: dict[str, Any], payload: dict[str, Any], column: str, labels: Labels) -> dict[str, Any]:
     """종류별로 나눈 결과 옆에 실을 것 — 값의 이름과, 모든 줄이 왔을 때의 건수 합계. 비율은 합치지 않는다."""
     table = str((arguments.get("source") or {}).get("table"))
@@ -353,8 +413,8 @@ def kind_totals(arguments: dict[str, Any], payload: dict[str, Any], column: str,
 
 # ── 순위 ──────────────────────────────────────────────────────────────────────
 
-def asked_rank(question: str) -> tuple[str, bool, str | None] | None:
-    """질문이 묻는 순위 — (asc/desc, 비율인가, good/bad/None). 두 방향을 다 말하거나 순위 말이 없으면 None."""
+def _rank_words(question: str) -> tuple[bool, str] | None:
+    """(낮은 쪽인가, 순위 말 옆의 지표 말). 두 방향을 다 말하거나 순위 말이 없으면 None."""
     low, high = _LOW.search(question), _HIGH.search(question)
     if bool(low) == bool(high):
         return None
@@ -363,6 +423,15 @@ def asked_rank(question: str) -> tuple[str, bool, str | None] | None:
     before, after = question[max(0, match.start() - 14):match.start()], question[match.end():match.end() + (14 if match.group().isascii() else 8)]
     # 지표 말은 순위 말 바로 앞(「성공률이 가장 낮은」)에 있고, 없을 때만 바로 뒤(「가장 낮은 성공률」)를 본다
     near = before if _RATE.search(before) or _COUNT.search(before) or _GOOD.search(before) or _BAD.search(before) else after
+    return bool(low), near
+
+
+def asked_rank(question: str) -> tuple[str, bool, str | None] | None:
+    """질문이 묻는 순위 — (asc/desc, 비율인가, good/bad/None). 두 방향을 다 말하거나 순위 말이 없으면 None."""
+    words = _rank_words(question)
+    if words is None:
+        return None
+    low, near = words
     rates, counts = list(_RATE.finditer(near)), list(_COUNT.finditer(near))
     rate = bool(rates) and (not counts or rates[-1].start() > counts[-1].start())
     return "asc" if low else "desc", rate, _tone(near)
@@ -373,14 +442,38 @@ def _tone(text: str) -> str | None:
     return None if good == bad else "good" if good else "bad"
 
 
+def _bad_kind(text: str) -> str | None:
+    """「절단」이면 drop, 「실패」면 fail. 둘 다이거나 다른 나쁜 것(손실 · 오류)이면 None."""
+    drop, fail = bool(_DROP.search(text)), bool(_FAIL.search(text))
+    return None if drop == fail else "drop" if drop else "fail"
+
+
+def asked_bad_kind(question: str) -> str | None:
+    words = _rank_words(question)
+    return _bad_kind(words[1]) if words else None
+
+
+def _aggregation_kind(item: dict[str, Any]) -> str | None:
+    top, minus = _leaf(item.get("numerator") or item.get("column")), _leaf(item.get("numerator_minus") or item.get("minus"))
+    if _concept(top) == "attempt" and _concept(minus) == "success":
+        return "fail"
+    return _bad_kind(top)
+
+
+def _difference_tone(top: str, minus: str) -> str | None:
+    """뺀 값의 뜻. 바탕 열이 이미 나쁜 것(절단 − 정상 해제)이면 그대로 나쁜 것이고, 시도 − 성공일 때만 뜻이 뒤집힌다."""
+    if _concept(top) == "attempt":
+        return {"good": "bad", "bad": "good"}.get(_tone(minus) or "")
+    return _tone(top)
+
+
 def _aggregation_tone(item: dict[str, Any]) -> str | None:
     if item.get("function") == "ratio_pct":
-        minus = _tone(_leaf(item.get("numerator_minus"))) if item.get("numerator_minus") else None
         if item.get("numerator_minus"):
-            return {"good": "bad", "bad": "good"}.get(minus or "")
+            return _difference_tone(_leaf(item.get("numerator")), _leaf(item["numerator_minus"]))
         return _tone(_leaf(item.get("numerator")))
-    if item.get("minus"):  # 시도 − 성공 = 실패
-        return {"good": "bad", "bad": "good"}.get(_tone(_leaf(item["minus"])) or "")
+    if item.get("minus"):
+        return _difference_tone(_leaf(item.get("column")), _leaf(item["minus"]))
     leaf = _leaf(item.get("column"))
     # 시도 열의 합계에 「실패」라는 이름을 붙여도 실패 건수가 아니다
     return _tone(leaf) or (None if _concept(leaf) == "attempt" and not item.get("where") else _tone(str(item.get("alias") or "")))
@@ -409,6 +502,11 @@ def rank_problem(question: str, arguments: dict[str, Any], ratio_supported: bool
         return "order", (f"질문은 비율의 순위인데 {target}(합계·건수) 순으로 {arguments['limit']}개를 잘랐다 — 비율이 "
                          f"{'낮은' if direction == 'asc' else '높은'} 곳이 빠진다. aggregations 에 {RATIO_EXAMPLE} 를 넣고 "
                          f'order_by 를 [{{"column":"RATE","direction":"{direction}"}}] 로 하라. 표본이 적은 묶음은 having 으로 뺀다')
+    wanted, held = asked_bad_kind(question), _aggregation_kind(item)
+    if wanted and held and wanted != held:
+        names = {"drop": "절단(붙은 콜이 끊긴 것)", "fail": "실패(시도 − 성공)"}
+        return "order", (f"질문은 {names[wanted]}의 순위인데 {target} 은 {names[held]}이다. 둘은 다른 값이다. "
+                         f"표에서 {names[wanted]}에 맞는 열로 aggregations 를 만들고 그 alias 를 order_by 에 쓴다")
     own = _aggregation_tone(item)
     if (tone is None) != (own is None):
         return None  # 한쪽 뜻을 모른다 — 방향을 말할 수 없다

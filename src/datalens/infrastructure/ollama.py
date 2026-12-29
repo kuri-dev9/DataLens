@@ -139,6 +139,9 @@ class OllamaProvider:
         last_progress = started
         chunk_count = 0
         thinking_chunk_count = 0
+        thinking_chars = 0
+        thinking_from: float | None = None
+        thinking_to: float | None = None
         outcome = "completed"
         try:
             # 타임아웃은 유휴 판정(청크 간 간격)이다. 전역 deadline으로 자르지 않는다 —
@@ -159,6 +162,9 @@ class OllamaProvider:
                     message = body.get("message") or {}
                     if message.get("thinking"):
                         thinking_chunk_count += 1
+                        thinking_chars += len(str(message["thinking"]))
+                        thinking_to = time.monotonic()
+                        thinking_from = thinking_from or thinking_to
                         if isinstance(message["thinking"], str) and sum(map(len, thinking_head)) < EMPTY_HEAD_CHARS:
                             thinking_head.append(message["thinking"])
                     chunk = message.get("content") or ""
@@ -203,6 +209,8 @@ class OllamaProvider:
                 load_ms=self._ns_to_ms(final.get("load_duration")),
                 prompt_eval_ms=self._ns_to_ms(final.get("prompt_eval_duration")),
                 eval_ms=self._ns_to_ms(final.get("eval_duration")),
+                thinking_chars=thinking_chars,
+                thinking_ms=int((thinking_to - thinking_from) * 1000) if thinking_from and thinking_to else 0,
             )
             # 스트림이 어떻게 끝났든 "그동안 무엇이 흐르고 있었는지"를 남긴다.
             # 화면에 ping만 보이는 턴이 죽은 행인지 비가시 생성(thinking·사고 블록)인지는
@@ -217,6 +225,8 @@ class OllamaProvider:
                     "elapsed_ms": int((time.monotonic() - started) * 1000),
                     "chunks": chunk_count,
                     "thinking_chunks": thinking_chunk_count,
+                    "think": think,
+                    "thinking_chars": thinking_chars,
                     "visible_chars": sum(len(part) for part in content_parts),
                     "tool_call_count": len(calls),
                     "prompt_eval_count": usage.prompt_tokens,
@@ -256,6 +266,8 @@ class OllamaProvider:
                 "thinking_head": "".join(thinking_head)[:EMPTY_HEAD_CHARS],
                 "chunks": chunk_count,
                 "thinking_chunks": thinking_chunk_count,
+                "thinking_chars": usage.thinking_chars,
+                "thinking_ms": usage.thinking_ms,
                 "eval_count": self._optional_int(final.get("eval_count")),
                 "done_reason": final.get("done_reason"),
             })

@@ -67,7 +67,11 @@ def fix_year(question: str, arguments: Any, today: date) -> str | None:
 # ── 계산한 값의 순위 · 「N건 이상」 ───────────────────────────────────────────
 
 _MINIMUM = re.compile(r"(\d[\d,]*)\s*(?:건|회|콜|명|번|件|回|呼|人)\s*(이상|以上|초과|넘|超|미만|未満|이하|以下)")
-_OPERATORS = {"이상": "gte", "以上": "gte", "초과": "gt", "넘": "gt", "超": "gt", "미만": "lt", "未満": "lt", "이하": "lte", "以下": "lte"}
+# 「50% 이상 떨어진」은 변화의 크기이지 묶음의 비율에 거는 조건이 아니다
+_MINIMUM_RATE = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)\s*(?:%|％|퍼센트|パーセント|percent)\s*(?:을|를|보다|より|を)?\s*(이상|以上|초과|넘|超|미만|未満|이하|以下|밑|낮은|下回|低い)"
+                           r"(?!\s*(?:으로\s*)?(?:떨어|감소|하락|줄|늘|증가|상승|벌어|차이|低下|減|増|下が|上が))")
+_RATE_WORDS = re.compile(r"[가-힣]{1,4}(?:률|율)|[一-龥]{1,4}率|\w*\s*rate\b", re.I)
+_OPERATORS = {"밑": "lt", "낮은": "lt", "下回": "lt", "低い": "lt", "이상": "gte", "以上": "gte", "초과": "gt", "넘": "gt", "超": "gt", "미만": "lt", "未満": "lt", "이하": "lte", "以下": "lte"}
 
 
 def measures(arguments: dict[str, Any], separates: dict[str, dict[str, list[str]]]) -> dict[str, str]:
@@ -110,12 +114,16 @@ def fix_rank(question: str, arguments: Any, separates: dict[str, dict[str, list[
     columns = measures(arguments, separates)
     if not {"attempt", "success"} <= set(columns) or "fail" in columns:
         return None
+    kind = query_check.asked_bad_kind(question)
+    if tone == "bad" and kind != "fail":
+        return None  # 절단 · 손실은 시도 − 성공이 아니다
     order = arguments.get("order_by")
     first = order[0] if isinstance(order, list) and order and isinstance(order[0], dict) else {}
     current = next((a for a in _aggregations(arguments) if a.get("alias") == first.get("column")), None)
     if current is not None:
         own = query_check._aggregation_tone(current)
-        if own is not None and (current.get("function") == "ratio_pct") == rate and (rate or own == tone):
+        if own is not None and (current.get("function") == "ratio_pct") == rate and (rate or own == tone) and (
+                not kind or query_check._aggregation_kind(current) in (None, kind)):
             return None  # 맞는 값으로 줄을 세웠다(방향은 rank_problem 이 본다)
         if current.get("where"):
             return None
@@ -139,18 +147,28 @@ def fix_rank(question: str, arguments: Any, separates: dict[str, dict[str, list[
     return f"order_by: 질문이 묻는 {'실패' if tone == 'bad' else '성공'} {'비율' if rate else '건수'} {alias} 로 줄을 세움"
 
 
-def fix_minimum(question: str, arguments: Any, separates: dict[str, dict[str, list[str]]]) -> str | None:
-    """「시도 30건 이상인 곳」 — 묶은 뒤의 합계에 거는 조건(`having`)이다. 빠졌거나 행 조건(`filters`)으로 적었으면 옮긴다."""
+def fix_minimum(question: str, arguments: Any, separates: dict[str, dict[str, list[str]]], functions: str = "") -> str | None:
+    """「시도 30건 이상」「성공률 95% 미만」 — 묶은 뒤의 값에 거는 조건(`having`)이다. 빠졌거나 행 조건(`filters`)으로 적었으면 옮긴다.
+
+    조건이 여럿이면 하나씩 본다. 각 조건의 지표는 앞 조건 뒤부터 그 수까지의 말에서 찾는다."""
     if not isinstance(arguments, dict) or not arguments.get("group_by") or not _aggregations(arguments):
         return None
-    found = list(_MINIMUM.finditer(question))
-    if len(found) != 1:
-        return None
-    m = found[0]
-    value, operator = int(m.group(1).replace(",", "")), _OPERATORS[m.group(2)]
-    before = question[max(0, m.start() - 20):m.start()]
-    concepts = [c for c in ("attempt", "success", "fail") if query_check._CONCEPTS_BY_NAME[c].search(before)]
+    found = sorted([(m, False) for m in _MINIMUM.finditer(question)] + [(m, True) for m in _MINIMUM_RATE.finditer(question)],
+                   key=lambda item: item[0].start())
     columns = measures(arguments, separates)
+    done, last = [], 0
+    for m, rate in found:
+        before = question[max(last, m.start() - 20):m.start()]
+        last = m.end()
+        note = (_rate_condition if rate else _count_condition)(m, before, arguments, columns, functions)
+        done += [note] if note else []
+    return " · ".join(done) or None
+
+
+def _count_condition(m: re.Match[str], before: str, arguments: dict[str, Any], columns: dict[str, str], functions: str) -> str | None:
+    value, operator = int(m.group(1).replace(",", "")), _OPERATORS[m.group(2)]
+    before = _RATE_WORDS.sub(" ", before)
+    concepts = [c for c in ("attempt", "success", "fail") if query_check._CONCEPTS_BY_NAME[c].search(before)]
     if len(concepts) != 1:
         return None
     if concepts[0] == "fail" and "fail" not in columns:
@@ -175,6 +193,37 @@ def fix_minimum(question: str, arguments: Any, separates: dict[str, dict[str, li
     alias = _alias_of(arguments, wanted)
     arguments["having"] = [*having, {"alias": alias, "operator": operator, "value": value}]
     return f"having: 질문의 「{m.group(0)}」 조건을 묶음 합계 {alias} 에 걺"
+
+
+def _rate_condition(m: re.Match[str], before: str, arguments: dict[str, Any], columns: dict[str, str], functions: str) -> str | None:
+    value, operator = float(m.group(1)), _OPERATORS[m.group(2)]
+    value = int(value) if value.is_integer() else value
+    words = [w.group(0) for w in _RATE_WORDS.finditer(before)]
+    tone, kind = (_tone(words[-1]), query_check._bad_kind(words[-1])) if words else (None, None)
+    if tone is None:
+        return None
+    ratios = [a for a in _aggregations(arguments) if a.get("function") == "ratio_pct" and a.get("alias") and not a.get("where")]
+    same = [a for a in ratios if query_check._aggregation_tone(a) == tone and (tone == "good" or query_check._aggregation_kind(a) == kind)]
+    having = [h for h in arguments.get("having") or () if isinstance(h, dict)]
+    named = {str(a["alias"]) for a in same}
+    for h in having:
+        if h.get("alias") in named and isinstance(h.get("value"), (int, float)):
+            if h["value"] == value or abs(h["value"] * 100 - value) > 1e-9:
+                return None  # 이미 걸었거나 다른 뜻으로 건 조건이다
+            h["value"] = value
+            return f"having: {h['alias']} 는 퍼센트라 0~1 로 적은 값을 {value} 로"
+    if len(same) == 1:
+        alias = str(same[0]["alias"])
+    elif not same and (tone == "good" or kind == "fail") and {"attempt", "success"} <= set(columns) and "ratio_pct" in functions:
+        wanted = {"function": "ratio_pct", "numerator": columns["success" if tone == "good" else "attempt"], "denominator": columns["attempt"],
+                  "alias": "SUCCESS_RATE" if tone == "good" else "FAILURE_RATE"}
+        if tone == "bad":
+            wanted["numerator_minus"] = columns["success"]
+        alias = _alias_of(arguments, wanted)
+    else:
+        return None
+    arguments["having"] = [*having, {"alias": alias, "operator": operator, "value": value}]
+    return f"having: 질문의 「{m.group(0)}」 조건을 묶음 비율 {alias} 에 걺"
 
 
 # ── 빈 결과 ───────────────────────────────────────────────────────────────────
@@ -239,6 +288,87 @@ def missing_rank_values(answer: str, ranked: dict[str, Any] | None) -> list[dict
     vague = all(len(str(r[k])) < 3 and str(r[k]).isdigit() for r in ranked["rows"] for k in keys)
     said = ranked["rows"][:1] if vague else [r for r in ranked["rows"] if all(_written(text, r[k]) for k in keys)]
     return [{**{k: r[k] for k in keys}, alias: r[alias]} for r in said if not _written(text, r[alias])]
+
+
+#: 질문이 값을 달라고 한 건수 — 「건수」까지 적은 것만 본다(「시도가 있나」는 값을 물은 것이 아니다)
+_COUNT_ASKED = {
+    "attempt": re.compile(r"(?:시도|試行)\s*(?:건수|횟수|수|件数|回数|数)|\battempt counts?\b", re.I),
+    "success": re.compile(r"(?:성공|成功)\s*(?:건수|횟수|수|件数|回数|数)|\bsuccess counts?\b", re.I),
+    "fail": re.compile(r"(?:실패|失敗)\s*(?:건수|횟수|수|件数|回数|数)|\bfail(?:ure)? counts?\b", re.I),
+}
+#: 지표 이름 바로 뒤가 이러면 달라는 것이 아니라 조건이거나 빼라는 것이다 — 「성공률이 90% 이하인」 「비율은 빼고」
+_NOT_ASKED = re.compile(r"\s*(?:이|가|은|는|을|를|도|が|は|を|も)?\s*(?:\d|빼|말고|없이|제외|除|不要|なし)")
+_ANSWER_RATE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d+)?)(?![\d.]*\d)\s*(%|％|퍼센트|パーセント)?")
+
+
+def _metrics(question: str) -> dict[str, str]:
+    """질문이 값을 달라고 한 지표 → 질문의 말. rate_good · rate_fail · rate 는 비율, 나머지는 건수."""
+    out: dict[str, str] = {}
+    for m in _RATE_WORDS.finditer(question):
+        if not _NOT_ASKED.match(question, m.end()):
+            name = m.group(0).strip()
+            out.setdefault("rate_good" if query_check._GOOD.search(name) else "rate_fail" if query_check._FAIL.search(name) else "rate", name)
+    for kind, pattern in _COUNT_ASKED.items():
+        found = next((m for m in pattern.finditer(question) if not _NOT_ASKED.match(question, m.end())), None)
+        if found:
+            out[kind] = found.group(0)
+    return out
+
+
+def _metric_rows(kind: str, arguments: dict[str, Any], rows: list[dict[str, Any]]) -> list[tuple[dict[str, Any], float]]:
+    """조회 결과의 줄마다 그 지표의 값. 결과에 없으면 빈 목록. 시도와 성공 합계가 함께 왔으면 비율과 실패 건수는 계산한다."""
+    sums: dict[str, list[str]] = {}
+    rates = []
+    for a in _aggregations(arguments):
+        alias, concept = a.get("alias"), _concept(_leaf(a.get("column")))
+        if alias and a.get("function") == "ratio_pct":
+            rates.append(str(alias))
+        elif alias and a.get("function") == "sum" and concept and not a.get("minus") and not a.get("where"):
+            sums.setdefault(concept, []).append(str(alias))
+
+    def number(row: dict[str, Any], alias: str) -> float | None:
+        value = row.get(alias)
+        return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    if kind.startswith("rate") and len(rates) == 1:
+        return [(r, v) for r in rows if (v := number(r, rates[0])) is not None]
+    if kind in sums:
+        return [(r, v) for r in rows if (v := number(r, sums[kind][0])) is not None] if len(sums[kind]) == 1 else []
+    if kind not in ("rate_good", "rate_fail", "fail") or rates or len(sums.get("attempt", ())) != 1 or len(sums.get("success", ())) != 1:
+        return []
+    pairs = [(r, number(r, sums["attempt"][0]), number(r, sums["success"][0])) for r in rows]
+    if any(top is None or low is None or not 0 <= low <= top for _, top, low in pairs):
+        return []
+    if kind == "fail":
+        return [(r, top - low) for r, top, low in pairs]
+    return [(r, round((low if kind == "rate_good" else top - low) / top * 100, 2)) for r, top, low in pairs if top]
+
+
+def missing_metrics(question: str, answer: str, results: list[tuple[dict[str, Any], dict[str, Any]]]) -> dict[str, list[dict[str, Any]]]:
+    """질문이 달라고 했고 조회 결과에도 있는데 답에 값이 하나도 없는 지표 → 결과의 줄(묶은 열과 그 값) (ADR-050).
+
+    ``results`` = [(조회 인자, 결과)]. 어느 줄이든 값이 하나라도 답에 있으면 빠진 것이 아니다 — 몇 줄을 적을지는 답이 정한다."""
+    text = re.sub(r"(?<=\d),(?=\d{3})", "", answer)
+    said = [float(m.group(1)) for m in _ANSWER_RATE.finditer(text) if m.group(2) or "." in m.group(1) or m.group(1) == "100"]
+    out: dict[str, list[dict[str, Any]]] = {}
+    for kind, name in _metrics(question).items():
+        found: list[tuple[dict[str, Any], float]] = []
+        for arguments, payload in results:
+            rows = [r for r in payload.get("preview") or () if isinstance(r, dict)]
+            values = _metric_rows(kind, arguments, rows)
+            aliases = {str(a.get("alias")) for a in _aggregations(arguments)}
+            found = [({k: v for k, v in r.items() if k not in aliases}, v) for r, v in values] or found
+            if kind.startswith("rate"):
+                # 반올림했거나 반대쪽 비율(성공률 대신 실패율)로 적은 것도 답한 것이다
+                shown = any(abs(s - v) <= 0.5 or abs(s - (100 - v)) <= 0.5 for s in said for _, v in values)
+            else:
+                shown = any(_written(text, v) for _, v in values) or (bool(values) and re.search(r"\d\s*[만万]", text) is not None)
+            if shown:
+                found = []
+                break
+        if found:
+            out[name] = [{**keys, name: f"{v:g}%" if kind.startswith("rate") else v} for keys, v in found]
+    return out
 
 
 def failures(arguments: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
@@ -392,3 +522,13 @@ def say_unusable(answer: str, names: list[str], used: str | None, locale: str) -
         return answer
     other = _UNUSABLE_OTHER[lang].format(table=used) if used else ""
     return _UNUSABLE_FIRST[lang].format(name=", ".join(names), other=other) + answer
+
+
+#: 이 화면의 답에 쓰지 않는 글자 — 키릴 · 아르메니아 · 히브리 · 아랍 · 인도 · 태국 · 조지아. 그리스 글자는 단위와 기호로 쓴다
+_FOREIGN = re.compile("[\u0400-\u058f\u0590-\u08ff\u0900-\u0eff\u10a0-\u10ff\ufb1d-\ufdff\ufe70-\ufefc]+")
+
+
+def foreign_words(answer: str, seen: Any) -> list[str]:
+    """질문에도 조회 결과에도 없는 다른 나라 글자. 모델이 낱말 하나를 엉뚱한 말로 적은 것이다(ADR-049)."""
+    known = " ".join(str(s or "") for s in seen)
+    return [w for w in dict.fromkeys(_FOREIGN.findall(answer or "")) if w not in known]

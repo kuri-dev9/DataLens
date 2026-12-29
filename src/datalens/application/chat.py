@@ -55,6 +55,12 @@ class Agent(Protocol):
     ) -> AgentResult: ...
 
 
+def _think_of(result: Any) -> dict[str, Any]:
+    """질문이 think 를 정한 턴만 — 켰는지 · 생각한 시간과 글자 수 · 끄고 다시 답했는지(ADR-048)."""
+    record = getattr(result, "think", None)
+    return {"think": record} if record else {}
+
+
 class ChatApplicationService:
     def __init__(
         self,
@@ -81,12 +87,13 @@ class ChatApplicationService:
         self, session: Session, message: str, request_id: str, deadline: float, mode: Mode = "agent",
         locale: str | None = None,
         display_question: str | None = None,
+        think: bool | None = None,
     ) -> dict:
         started = time.monotonic()
         self._active[request_id] = (started, mode)
         try:
             base, session = _turn_session(session, locale)
-            return await self._handle(session, message, request_id, deadline, mode, started, base, display_question)
+            return await self._handle(session, message, request_id, deadline, mode, started, base, display_question, think)
         finally:
             self._active.pop(request_id, None)
 
@@ -94,6 +101,7 @@ class ChatApplicationService:
         self, session: Session, message: str, request_id: str, deadline: float, mode: Mode, started: float,
         base_locale: str | None = None,
         display_question: str | None = None,
+        think: bool | None = None,
     ) -> dict:
         context = bind_request_id(request_id)
         received, style = message, None
@@ -102,7 +110,7 @@ class ChatApplicationService:
             message, style = answer_style.apply(message, self._runtime.answer_style())
         recall = await self._recall(session, message, mode)
         try:
-            result = await self._agent.run(session, message, deadline, hints=render_hints(recall), **self._mode_kwargs(mode))
+            result = await self._agent.run(session, message, deadline, hints=render_hints(recall), **self._mode_kwargs(mode, think))
         except Exception:
             self._feedback(recall, succeeded=False)
             raise
@@ -144,6 +152,7 @@ class ChatApplicationService:
                 "context": result.context,
                 # 이번 턴에 실은 것(모드·맥락 구성·파라미터·도구 수·이력 항목 수).
                 "profile": result.profile,
+                **_think_of(result),
             },
             "error": None,
         }
@@ -158,13 +167,14 @@ class ChatApplicationService:
         mode: Mode = "agent",
         locale: str | None = None,
         display_question: str | None = None,
+        think: bool | None = None,
     ) -> dict:
         started = time.monotonic()
         self._active[request_id] = (started, mode)
         try:
             base, session = _turn_session(session, locale)
             return await self._handle_stream(session, message, request_id, deadline, event_sink, mode, started, base,
-                                             display_question)
+                                             display_question, think)
         finally:
             self._active.pop(request_id, None)
 
@@ -179,6 +189,7 @@ class ChatApplicationService:
         started: float,
         base_locale: str | None = None,
         display_question: str | None = None,
+        think: bool | None = None,
     ) -> dict:
         context = bind_request_id(request_id)
 
@@ -196,7 +207,7 @@ class ChatApplicationService:
             # 무엇을 근거로 지름길을 탔는지 사용자가 볼 수 있어야 한다.
             await event_sink("memory", recall.public())
         try:
-            result = await self._agent.run(session, message, deadline, sink, render_hints(recall), **self._mode_kwargs(mode))
+            result = await self._agent.run(session, message, deadline, sink, render_hints(recall), **self._mode_kwargs(mode, think))
         except Exception:
             self._feedback(recall, succeeded=False)
             raise
@@ -237,6 +248,7 @@ class ChatApplicationService:
                 # 일부를 못 봤다는 뜻이고, 답변의 "확인할 수 없다"는 그 결과일 수 있다.
                 "context": result.context,
                 "profile": result.profile,
+                **_think_of(result),
             },
         }
 
@@ -263,9 +275,9 @@ class ChatApplicationService:
         )
 
     @staticmethod
-    def _mode_kwargs(mode: Mode) -> dict[str, Any]:
+    def _mode_kwargs(mode: Mode, think: bool | None = None) -> dict[str, Any]:
         # agent 는 예전 호출 모양 그대로 부른다 — mode 인자를 모르는 Agent 구현도 그대로 돈다.
-        return {} if mode == "agent" else {"mode": mode}
+        return {**({} if mode == "agent" else {"mode": mode}), **({} if think is None else {"think": think})}
 
     def _record(
         self,
@@ -329,6 +341,7 @@ class ChatApplicationService:
                 "stop_reason": raw.get("stop_reason"),
                 "answer_chars": len(result.answer),
                 "history_used": profile.get("history_used"),
+                **_think_of(result),
                 # Ollama 단계별 시간 — load 가 크면 모델을 다시 올린 것이다(keep_alive 판단 근거).
                 **(usage.timings() if usage is not None and hasattr(usage, "timings") else {"load_ms": None, "prompt_eval_ms": None, "eval_ms": None}),
             },

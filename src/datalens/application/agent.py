@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -69,7 +70,7 @@ def _query_args_summary(arguments: dict[str, Any]) -> str:
         "filters": arguments.get("filters"),
         "partition_scope": arguments.get("partition_scope"),
         "aggregations": [
-            {k: a.get(k) for k in ("function", "column", "alias", "where") if a.get(k) is not None}
+            {k: a.get(k) for k in ("function", "column", "minus", "numerator", "numerator_minus", "denominator", "alias", "where") if a.get(k) is not None}
             for a in arguments.get("aggregations") or () if isinstance(a, dict)
         ] or None,
         "group_by": arguments.get("group_by"),
@@ -297,6 +298,13 @@ _RANK_VALUE_RETRY = {
     "ja": "[DataLens 案内] 直前の回答に、順位を決めた値がありません。照会結果: {rows}\n{name} が順位の基準です({meaning})。"
           "挙げた対象ごとにこの値を添えて、回答全体を書き直してください。ツールは呼ばず、修正した旨は書かないでください。",
 }
+# 질문이 달라고 한 지표가 조회 결과에 있는데 답에 없을 때(ADR-050). 순위의 기준 값이 빠진 것과 같은 한 번을 나눠 쓴다
+_METRIC_RETRY = {
+    "ko": "[DataLens 안내] 질문은 {name} 을(를) 물었는데 방금 답에 그 값이 없습니다. 조회 결과로 계산해 둔 값: {rows}\n"
+          "답에 말한 대상마다 이 값을 함께 적어 답 전체를 다시 쓰세요. 도구는 다시 부르지 말고, 고쳤다는 말은 쓰지 마세요.",
+    "ja": "[DataLens 案内] 質問は {name} を尋ねていますが、直前の回答にその値がありません。照会結果から計算した値: {rows}\n"
+          "回答で挙げた対象ごとにこの値を添えて、回答全体を書き直してください。ツールは呼ばず、修正した旨は書かないでください。",
+}
 _RANK_VALUE_LINE = {"ko": "\n\n순위의 기준 값: {rows}", "ja": "\n\n順位の基準値: {rows}"}
 # 조회는 했는데 그 결과에 없는 수를 답에 적었을 때 한 번 더 쓰게 하는 지시(ADR-046)
 _WRONG_NUMBER_RETRY = {
@@ -304,6 +312,37 @@ _WRONG_NUMBER_RETRY = {
           "failures 의 값을 쓰고, 오늘은 {today} 이니 연도는 그에 맞춥니다. 필요한 값이 결과에 없으면 그 값을 조회하세요. 고쳤다는 말은 쓰지 마세요.",
     "ja": "[DataLens 案内] 直前の回答の {v} は、照会結果にない数値です。照会結果の値をそのまま写して、回答全体を書き直してください。試行と成功の差は "
           "failures の値を使い、今日は {today} なので年はそれに合わせます。必要な値が結果になければ照会してください。修正した旨は書かないでください。",
+}
+# 답에 이 화면이 쓰지 않는 글자가 섞였을 때 한 번 더 쓰게 하는 지시(ADR-049)
+_FOREIGN_RETRY = {
+    "ko": "[DataLens 안내] 방금 답의 {v} 은(는) 한국어가 아닌 글자입니다. 내용과 수치는 그대로 두고 그 낱말만 한국어로 고쳐 답 전체를 다시 쓰세요. "
+          "도구는 다시 부르지 말고, 고쳤다는 말은 쓰지 마세요.",
+    "ja": "[DataLens 案内] 直前の回答の {v} は日本語ではない文字です。内容と数値はそのままにし、その語だけを日本語に直して回答全体を書き直してください。"
+          "ツールは呼ばず、修正した旨は書かないでください。",
+}
+# 고쳐 쓸 시간이 모자라 첫 답을 보여 줄 때, 확인하지 못한 부분을 답 앞에 밝힌다(ADR-049)
+_UNSURE = {
+    "number": {"ko": "아래 답의 {v} 은(는) 조회 결과에서 확인하지 못한 수입니다. 이 값은 쓰지 말고 다시 조회해 주세요.",
+               "ja": "以下の回答の {v} は、照会結果で確認できていない数値です。この値は使わず、もう一度照会してください。"},
+    "table": {"ko": "아래 답에는 값이 다른 이름으로 적힌 곳이 있을 수 있습니다. 조회 결과의 값은 {v} 입니다.",
+              "ja": "以下の回答には、値が別の名前で書かれている箇所がある可能性があります。照会結果の値は {v} です。"},
+    "span": {"ko": "질문하신 시각 가운데 {v} 은(는) 시간이 모자라 조회하지 못했습니다.",
+             "ja": "ご質問の時間帯のうち {v} は、時間が足りず照会できませんでした。"},
+    "metric": {"ko": "물어보신 {v} 값이 아래 답에 빠져 있습니다.", "ja": "お尋ねの {v} の値が、以下の回答に含まれていません。"},
+    "foreign": {"ko": "아래 답에 다른 나라 글자로 잘못 적힌 낱말이 있습니다: {v}", "ja": "以下の回答に、別の言語の文字で誤って書かれた語があります: {v}"},
+}
+
+
+def _with_unsure(answer: str, notes: list[str]) -> str:
+    return "\n".join(notes) + "\n\n" + answer if notes else answer
+
+
+# 질문이 시각 구간을 둘 말했는데 한쪽만 조회하고 답했을 때 한 번 더 조회하게 하는 지시
+_UNREAD_SPAN_RETRY = {
+    "ko": "[DataLens 안내] 질문이 말한 시각 가운데 {v} 은(는) 아직 조회하지 않았습니다. 같은 조건으로 partition_scope 만 바꿔 조회한 뒤, "
+          "두 구간의 값을 함께 적어 답 전체를 다시 쓰세요. 고쳤다는 말은 쓰지 마세요.",
+    "ja": "[DataLens 案内] 質問にある時間帯のうち {v} は、まだ照会していません。同じ条件で partition_scope だけを変えて照会し、"
+          "両方の時間帯の値を添えて回答全体を書き直してください。修正した旨は書かないでください。",
 }
 # 첫 빈 응답 뒤 다시 부를 때 붙이는 안내(2026-11-09). 전에는 **같은 입력**으로 다시 불러 같은 출력이 나왔다
 # (graphio 5번 · 토큰 149·145 · 청크 1 · 원문 0자 — Ollama 가 읽지 못한 도구 호출). 입력을 바꿔 다른 생성을 받는다
@@ -812,6 +851,8 @@ class AgentResult:
     # 이번 턴에 무엇을 실었나(모드·맥락 구성·파라미터·도구 수). 호출부가 "무엇을 보냈는지"를
     # 사후에 확인하는 통로다 — 설정 화면 값은 바뀔 수 있으므로 턴마다 남긴다.
     profile: dict[str, Any] | None = None
+    # 질문이 think 를 정했을 때만 — 켰는지 · 생각한 시간과 글자 수 · 끄고 다시 답했는지(ADR-048). 내용은 담지 않는다
+    think: dict[str, Any] | None = None
     # 마지막 LLM 호출에 실제로 실린 메시지·도구·응답(application/trace.py 가 블록으로 나눈다).
     # 메모리에만 보관되는 진단용 값이고 API 응답 본문에는 싣지 않는다.
     trace: dict[str, Any] | None = None
@@ -849,6 +890,8 @@ class BoundedAgent:
         timezone: str = "Asia/Seoul",
         runtime: RuntimeConfig | None = None,
         structured_retry_min_eval: int = 100,
+        think_num_predict: int = 8192,
+        reply_reserve_seconds: float = 0.0,
         conversations: Any = None,
         tool_guide: ToolGuidePort | None = None,
         explain_failure: bool = False,
@@ -868,6 +911,9 @@ class BoundedAgent:
         # 빈 출력의 생성 토큰이 이 값 이상이면 query 호출이 깨진 것으로 보고 강제 조회(`format`)로 한 번 받는다.
         # 실측 schema 호출 29~39 · query 호출 162~172 · 빈 출력 134~164 토큰. 0 이면 끈다. **초기값이다**
         self._structured_min_eval = structured_retry_min_eval
+        self._think_num_predict = think_num_predict
+        # 고쳐 쓸 때 답을 저장하고 돌려주는 데 남겨 두는 시간. 부르는 쪽도 같은 시각에 끊으므로 마감에 딱 맞추면 답이 닿지 않는다
+        self._reply_reserve = reply_reserve_seconds
         self._queryforge = queryforge
         self._max_tool_calls = max_tool_calls
         self._recovery_budget = recovery_budget
@@ -885,6 +931,7 @@ class BoundedAgent:
         hints: str | None = None,
         mode: Mode = "agent",
         profile: Profile | None = None,
+        think: bool | None = None,
     ) -> AgentResult:
         self._remaining(deadline)
         # 프롬프트 실험(lab)만 실효 설정을 직접 준다 — 저장하지 않은 화면 값으로 한 번 돌린다
@@ -908,6 +955,13 @@ class BoundedAgent:
         # 여기까지가 조립된 입력이다. 뒤에 붙는 것은 도구 호출 루프가 만든 메시지다.
         base_len = len(messages)
         policy = self._output_policy(profile)
+        # 질문이 정한 think(ADR-048). 켰을 때만 출력 상한을 넓힌다. num_ctx 는 건드리지 않는다 — 바꾸면 모델을 다시 올린다
+        plain = replace(policy, think=False)
+        think_record: dict[str, Any] | None = None
+        if think is not None:
+            policy = replace(policy, think=True, max_output_tokens=self._think_num_predict) if think else plain
+            think_record = {"requested": think, "thinking_ms": 0, "thinking_chars": 0, "model_ms": 0, "load_ms": 0, "retried": False}
+            profile = replace(profile, params={**profile.params, "think": think})
         sent = {
             **profile.public(),
             "tool_count": len(sent_tools),
@@ -958,7 +1012,7 @@ class BoundedAgent:
         pending_structured = False
         query_calls = 0
         partition_keys: dict[str, list[str]] = {}
-        table_columns: dict[str, dict[str, None]] = {}  # 표 정의 순서를 지킨다(`select *` 펼치기)
+        table_columns: dict[str, dict[str, str]] = {}  # 열 → 형식. 표 정의 순서를 지킨다(`select *` 펼치기)
         # 질문과 조회의 어긋남(ADR-044) — 종류마다 한 턴에 한 번 되묻고, 그다음은 실행하되 결과 옆에 적는다
         question = question_of(message)
         labels: query_check.Labels = {}
@@ -967,6 +1021,7 @@ class BoundedAgent:
         asked_rank = query_check.asked_rank(question)
         checked: dict[str, dict[str, Any]] = {}
         grouped_results: list[dict[str, Any]] = []
+        metric_results: list[tuple[dict[str, Any], dict[str, Any]]] = []  # 행이 있는 집계 조회의 (인자, 결과)
         table_retry: dict[str, Any] | None = None
         # 답에 근거를 남긴다(ADR-046) — 순위의 기준 값 · 실제 조회 기간 · 질문이 콕 집은, 여기서 쓸 수 없는 표
         today = datetime.now(ZoneInfo(self._timezone)).date()
@@ -979,6 +1034,30 @@ class BoundedAgent:
         seen_years = query_answer.asked_years(question, today) | query_answer.years([m.content for m in messages if m.role == "user"])
         windows: list[tuple[datetime, datetime]] = []
         unusable: list[str] = []
+        looked: list[tuple[datetime, datetime]] = []  # 0행이었던 것까지, 실행한 조회의 기간
+        span_retry: dict[str, Any] | None = None
+        # 검사에 걸린 첫 답(ADR-049) — 고쳐 쓰다가 시간이 다하거나 실패하면 확인하지 못한 부분을 밝히고 이것을 보여 준다
+        draft: dict[str, Any] | None = None
+        unsure: list[str] = []
+        foreign_retry: dict[str, Any] | None = None
+        spent = 0.0  # 마지막 생성에 든 시간
+
+        def again(kind: str, said: str, values: str = "") -> bool:
+            """고쳐 쓰게 할 것인가. 시간이 모자라면 False — 첫 답에 까닭을 붙여 그대로 낸다. 고쳐 쓸 때는 깊게 생각하지 않는다."""
+            nonlocal policy, draft, deadline
+            note = _UNSURE[kind].get(session.locale, _UNSURE[kind]["ko"]).format(v=values) if kind in _UNSURE else ""
+            if deadline - (0 if draft else self._reply_reserve) - time.monotonic() <= spent:
+                unsure.extend([note] if note else [])
+                warnings.append({"code": "DATALENS_REWRITE_SKIPPED", "action": "answered_with_note",
+                                 "detail": f"not enough time left to rewrite the answer ({kind})"})
+                return False
+            if draft is None:
+                deadline -= self._reply_reserve
+            draft = {"answer": said, "notes": [note] if note else [], "kind": kind}
+            policy = plain
+            return True
+
+        rejected: dict[str, int] = {}  # 거절된 조회(고친 뒤의 인자) → 횟수
         older: set[str] = set()  # 더 오래된 행을 가졌다고 QueryForge 가 알려 준 표
         read_older: set[str] = set()
         if profile.mode != "evidence" and "schema" in tool_map:
@@ -998,33 +1077,56 @@ class BoundedAgent:
                 step.update({"index": tool_count + 1, "tool": "llm"})
                 sent_tools = () if final_without_tools else self._sent_tools(tools, profile.tools, expanded)
                 sending = _compact_messages(messages, session.locale) if profile.tools == "lazy" else messages
+                deep = policy.think is True and think is True
+                held: list[str] = []  # 깊게 생각한 답은 상한에서 잘렸는지 본 뒤에 내보낸다 — 다시 답하면 글이 겹친다
+                generation_started = time.monotonic()
+
+                async def show(text: str) -> None:
+                    if deep:
+                        held.append(text)
+                    elif event_sink is not None:
+                        await event_sink("token", {"text": text})
+
                 try:
                     if pending_structured:
                         pending_structured = False
                         if event_sink is not None:
                             await event_sink("progress", {"stage": "structured_retry"})
-                        turn = await self._structured_turn(messages, tool_map["query"], deadline, policy, session.locale,
-                                                           structured_retry, message)
+                        writing = self._structured_turn(messages, tool_map["query"], deadline, policy, session.locale,
+                                                        structured_retry, message)
                     elif event_sink is not None and hasattr(self._provider, "complete_stream"):
-                        turn = await self._provider.complete_stream(
+                        writing = self._provider.complete_stream(
                             sending,
                             sent_tools,
                             deadline,
                             policy,
-                            lambda text: event_sink("token", {"text": text}),
+                            show,
                             lambda data: event_sink("progress", data),
                         )
                     else:
-                        turn = await self._provider.complete(sending, sent_tools, deadline, policy)
+                        writing = self._provider.complete(sending, sent_tools, deadline, policy)
+                    # 생성은 도는 중에 마감으로 끊지 않지만(ADR-033), 보여 줄 첫 답이 있으면 끊고 그것을 낸다
+                    turn = await (asyncio.wait_for(writing, self._remaining(deadline)) if draft else writing)
+                    spent = time.monotonic() - generation_started
                 except LLMTimeout as exc:
                     step["upstream_code"] = "LLM_IDLE_TIMEOUT"
                     step["detail"] = str(exc)
                     raise AgentTimeoutError("LLM deadline exceeded") from exc
+                except TimeoutError as exc:
+                    step["upstream_code"] = "REWRITE_TIMEOUT"
+                    raise AgentTimeoutError("no time left to rewrite the answer") from exc
                 except LLMUnavailable as exc:
                     step["upstream_code"] = "LLM_UNAVAILABLE"
                     step["detail"] = str(exc)
                     raise AgentUpstreamUnavailable("LLM provider failed") from exc
                 except LLMEmptyResponse as exc:
+                    if deep:
+                        # 생각만 하다 끝났다 — 끄고 한 번 다시 답한다. 아래 빈 출력 처리의 몫(안내 · 강제 조회)은 쓰지 않는다
+                        diagnostics = getattr(exc, "diagnostics", None) or {}
+                        policy = self._stop_thinking(plain, think_record, "empty", generation_started, diagnostics, warnings)
+                        if event_sink is not None:
+                            await event_sink("progress", {"stage": "think_off_retry"})
+                        continue
                     empty_outputs.append({"step": tool_count + 1, **(getattr(exc, "diagnostics", None) or {})})
                     if structured_retry is not None and structured_retry.get("ok") is False:
                         # 강제 조회를 실행하지 못했다(실패·대상 거름 없음) — 경고를 "조회를 거쳤다"로 남기면 graphio 가
@@ -1094,6 +1196,16 @@ class BoundedAgent:
                     raise AgentInvalidUpstreamResponse("LLM provider returned an invalid response") from exc
                 step.clear()
                 worst_usage = self._worst_usage(worst_usage, turn.usage)
+                if deep and not turn.tool_calls and (turn.stop_reason == "length" or not (turn.content or "").strip()):
+                    policy = self._stop_thinking(plain, think_record, "length" if turn.stop_reason == "length" else "empty",
+                                                 generation_started, turn.usage, warnings)
+                    if event_sink is not None:
+                        await event_sink("progress", {"stage": "think_off_retry"})
+                    continue
+                if think_record is not None:
+                    self._count_thinking(think_record, generation_started, turn.usage)
+                if held and event_sink is not None:
+                    await event_sink("token", {"text": "".join(held)})
 
                 if final_without_tools and turn.tool_calls and turn.stop_reason != "structured":
                     # 도구 목록을 비웠는데도 호출을 냈다 — 본문이 있으면 그것을 답으로 쓰고 호출은 버린다.
@@ -1116,7 +1228,7 @@ class BoundedAgent:
                             and (sent_tools or final_without_tools) and not _gave_up_without_query(answer)):
                         unbacked = _unbacked_numbers(
                             answer, facts, [m.content for m in messages if m.role == "user"])
-                        if unbacked:
+                        if unbacked and again("number", answer, ", ".join(unbacked[:5])):
                             unbacked_retry = {"step": tool_count + 1, "values": unbacked[:10],
                                               "first_answer_head": answer[:300],
                                               **({"tools_restored": True} if final_without_tools else {})}
@@ -1141,7 +1253,7 @@ class BoundedAgent:
                     # 빈 출력 처리(`empty_retried` 이미 참)가 곧바로 도구 없는 답으로 보내므로 끝없이 돌지 않는다
                     if (profile.mode != "evidence" and query_calls == 0 and no_query_retry is None
                             and unbacked_retry is None and "query" in tool_map and (sent_tools or final_without_tools)
-                            and _gave_up_without_query(answer)):
+                            and _gave_up_without_query(answer) and again("no_query", answer)):
                         no_query_retry = {"step": tool_count + 1, "first_answer_head": answer[:300],
                                           **({"tools_restored": True} if final_without_tools else {})}
                         final_without_tools = False
@@ -1163,7 +1275,7 @@ class BoundedAgent:
                             LOG.warning("answer_table_check_failed", exc_info=True)
                     if swapped:
                         shown = json.dumps(swapped[:10], ensure_ascii=False, default=str)
-                        if table_retry is None:
+                        if table_retry is None and again("table", answer, json.dumps(swapped[:3], ensure_ascii=False, default=str)):
                             table_retry = {"step": tool_count + 1, "rows": len(swapped), "first_answer_head": answer[:300]}
                             warnings.append({"code": "DATALENS_TABLE_MISMATCH_RETRY", "action": "regenerated_once",
                                              "detail": "values in the answer were given under the wrong name; asked once to rewrite"})
@@ -1178,20 +1290,55 @@ class BoundedAgent:
                         wrong = ([] if number_retry is not None else
                                  ([f"{n:,}" for n in query_answer.made_up(answer, received)] if query_calls else [])
                                  + sorted(query_answer.years(answer) - seen_years))
-                        if wrong:
+                        if wrong and again("number", answer, ", ".join(wrong[:5])):
                             number_retry = {"step": tool_count + 1, "values": wrong[:5], "first_answer_head": answer[:300]}
                             warnings.append({"code": "DATALENS_WRONG_NUMBER_RETRY", "action": "regenerated_once",
                                              "detail": "numbers in the answer were not in any query result; asked once to rewrite", "values": wrong[:5]})
                             messages.append(ProviderMessage("user", _WRONG_NUMBER_RETRY.get(session.locale, _WRONG_NUMBER_RETRY["ko"]).format(
                                 v=", ".join(wrong[:5]), today=today.isoformat())))
                             continue
+                        unread = query_check.unread_spans(question, looked) if looked and span_retry is None and sent_tools and tool_count < self._max_tool_calls else []
+                        if unread and again("span", answer, ", ".join(unread)):
+                            span_retry = {"step": tool_count + 1, "spans": unread, "first_answer_head": answer[:300]}
+                            warnings.append({"code": "DATALENS_UNREAD_PERIOD_RETRY", "action": "regenerated_once",
+                                             "detail": "a time span named in the question was never queried; asked once to query it", "values": unread})
+                            messages.append(ProviderMessage("user", _UNREAD_SPAN_RETRY.get(session.locale, _UNREAD_SPAN_RETRY["ko"]).format(v=", ".join(unread))))
+                            continue
+                        strange = [] if foreign_retry is not None else query_answer.foreign_words(
+                            answer, [m.content for m in messages if m.role in ("user", "tool")])
+                        if strange and again("foreign", answer, ", ".join(strange[:5])):
+                            foreign_retry = {"step": tool_count + 1, "values": strange[:5], "first_answer_head": answer[:300]}
+                            warnings.append({"code": "DATALENS_FOREIGN_WORD_RETRY", "action": "regenerated_once",
+                                             "detail": "the answer had words in another script; asked once to rewrite", "values": strange[:5]})
+                            messages.append(ProviderMessage("user", _FOREIGN_RETRY.get(session.locale, _FOREIGN_RETRY["ko"]).format(v=", ".join(strange[:5]))))
+                            continue
                         absent = query_answer.missing_rank_values(answer, ranked)
-                        if absent and rank_retry is None:
-                            rank_retry = {"step": tool_count + 1, "rows": len(absent), "first_answer_head": answer[:300]}
-                            warnings.append({"code": "DATALENS_RANK_VALUE_RETRY", "action": "regenerated_once",
-                                             "detail": "the value that decides the ranking was missing; asked once to rewrite"})
-                            messages.append(ProviderMessage("user", _RANK_VALUE_RETRY.get(session.locale, _RANK_VALUE_RETRY["ko"]).format(
-                                rows=json.dumps(absent[:10], ensure_ascii=False, default=str), name=ranked["alias"], meaning=rank_meaning)))
+                        lacking: dict[str, list[dict[str, Any]]] = {}
+                        # 물은 표를 못 읽었다고 답한 것과, 수가 틀려 이미 고쳐 쓰게 한 것은 다시 묻지 않는다
+                        if rank_retry is None and number_retry is None and metric_results and not unusable:
+                            try:
+                                lacking = query_answer.missing_metrics(question, answer, metric_results)
+                            except Exception:  # noqa: BLE001 — 검사는 보조다. 실패해도 답을 버리지 않는다
+                                LOG.warning("answer_metric_check_failed", exc_info=True)
+                        if absent and ranked:  # 순위의 기준 값이 곧 물은 지표면 같은 말을 두 번 하지 않는다
+                            top = ranked["rows"][0][ranked["alias"]]
+                            lacking = {name: rows for name, rows in lacking.items() if rows[0][name] not in (top, f"{top:g}%")}
+                        # 빠진 값은 한 번에 말한다 — 종류를 하나 더 두면 모델을 부르는 횟수의 상한이 는다
+                        if (absent or lacking) and rank_retry is None and again("metric" if lacking else "rank", answer, ", ".join(lacking)):
+                            rank_retry = {"step": tool_count + 1, "rows": len(absent), "first_answer_head": answer[:300],
+                                          **({"metrics": list(lacking)} if lacking else {})}
+                            told = []
+                            if absent:
+                                warnings.append({"code": "DATALENS_RANK_VALUE_RETRY", "action": "regenerated_once",
+                                                 "detail": "the value that decides the ranking was missing; asked once to rewrite"})
+                                told.append(_RANK_VALUE_RETRY.get(session.locale, _RANK_VALUE_RETRY["ko"]).format(
+                                    rows=json.dumps(absent[:10], ensure_ascii=False, default=str), name=ranked["alias"], meaning=rank_meaning))
+                            for name, rows in lacking.items():
+                                warnings.append({"code": "DATALENS_METRIC_RETRY", "action": "regenerated_once", "values": [name],
+                                                 "detail": "a metric named in the question was in the query result but not in the answer; asked once to rewrite"})
+                                told.append(_METRIC_RETRY.get(session.locale, _METRIC_RETRY["ko"]).format(
+                                    name=name, rows=json.dumps(rows[:GROUPED_PREVIEW_ROWS], ensure_ascii=False, default=str)))
+                            messages.append(ProviderMessage("user", "\n\n".join(told)))
                             continue
                         if absent:
                             answer += _RANK_VALUE_LINE.get(session.locale, _RANK_VALUE_LINE["ko"]).format(
@@ -1199,6 +1346,7 @@ class BoundedAgent:
                         answer = query_answer.true_period(answer, windows)
                         answer = query_answer.say_older(answer, read_older, session.locale)
                         answer = query_answer.say_unusable(answer, unusable, active_table if query_calls else None, session.locale)
+                    answer = _with_unsure(answer, unsure)
                     updated = self._updated_session(
                         session,
                         message,
@@ -1233,6 +1381,7 @@ class BoundedAgent:
                         plan=tuple(plan),
                         context=worst_usage.public() if worst_usage else None,
                         profile=sent,
+                        think=think_record,
                         trace={
                             "messages": list(messages),
                             "tools": sent_tools,
@@ -1247,6 +1396,8 @@ class BoundedAgent:
                             **({"table_retry": table_retry} if table_retry else {}),
                             **({"rank_retry": rank_retry} if rank_retry else {}),
                             **({"number_retry": number_retry} if number_retry else {}),
+                            **({"foreign_retry": foreign_retry} if foreign_retry else {}),
+                            **({"span_retry": span_retry} if span_retry else {}),
                         },
                     )
 
@@ -1274,10 +1425,11 @@ class BoundedAgent:
                             arguments, partition_keys, table_columns, asked_rank[0] if asked_rank else "desc")
                         split_by = None
                         try:
+                            fixes += query_args.fix_selected(question, arguments, partition_keys, asked_rank is not None)
                             fixes += query_check.fix_values(arguments, labels)
                             fixes += filter(None, (query_answer.fix_year(question, arguments, today),
                                                    query_answer.fix_rank(question, arguments, separates, query_schema),
-                                                   query_answer.fix_minimum(question, arguments, separates),
+                                                   query_answer.fix_minimum(question, arguments, separates, query_schema),
                                                    query_check.narrow_buckets(question, arguments)))
                             # 질문이 말한 종류가 하나이고 조회가 그 열에 아무 조건도 두지 않았으면 되묻지 않고 넣는다 —
                             # 답이 하나로 정해지는데 되묻기 한 번이 30~60초였다(ADR-046)
@@ -1287,6 +1439,7 @@ class BoundedAgent:
                             trimmed = query_check.trim_end(question, arguments)
                             split_by = query_check.split_kinds(question, arguments, labels, separates)
                             fixes += [trimmed] if trimmed else []
+                            fixes += filter(None, (None if split_by else query_check.split_groups(question, arguments, labels, separates),))
                             if split_by:
                                 fixes.append(f"group_by: 질문이 {split_by} 를 정하지 않아 값마다 나눔")
                         except Exception:  # noqa: BLE001 — 보조다. 실패해도 조회를 막지 않는다
@@ -1326,7 +1479,8 @@ class BoundedAgent:
                                 },
                             )
                         recovery_count = self._claim_recovery(recovery_count)
-                        recovery = self._recovery_message(call.name, "INVALID_TOOL_ARGUMENTS", validation_error)
+                        repeated = self._repeated(call.name, arguments, rejected, table_columns, partition_keys)
+                        recovery = self._recovery_message(call.name, "INVALID_TOOL_ARGUMENTS", validation_error + repeated)
                         if profile.tools == "lazy" and call.name not in expanded:
                             # 요약본만 보고 인자를 틀렸다 — 전체 정의를 오류와 함께 주고 이후 펼쳐 둔다.
                             expanded.append(call.name)
@@ -1440,7 +1594,9 @@ class BoundedAgent:
                             if recovery_count >= self._recovery_budget:
                                 raise AgentQueryRejected(failure, tool_calls=tool_count, recovery_count=recovery_count)
                             recovery_count += 1
-                            recovery = self._queryforge_recovery_message(call.name, failure)
+                            repeated = "" if failure.code == "RESOURCE_LIMIT_EXCEEDED" else self._repeated(
+                                call.name, arguments, rejected, table_columns, partition_keys)
+                            recovery = self._queryforge_recovery_message(call.name, failure, repeated)
                             if profile.tools == "lazy" and call.name not in expanded:
                                 expanded.append(call.name)
                                 recovery = self._with_definition(recovery, definition)
@@ -1501,12 +1657,16 @@ class BoundedAgent:
                             bounded["check_note"] = "이 결과는 질문과 어긋난다: " + " / ".join(mismatches.values())
                             warnings.append({"code": "DATALENS_QUERY_MISMATCH", "action": "answered_with_note",
                                              "detail": bounded["check_note"], "kinds": list(mismatches)})
+                        ran = query_answer.window(tool_arguments)
+                        looked += [ran] if ran else []
                         empty = query_answer.empty_note(tool_arguments, bounded, labels)
                         if empty:
                             bounded["empty_note"] = empty
                         else:
                             read = query_answer.window(tool_arguments)
                             windows += [read] if read else []
+                            if tool_arguments.get("aggregations"):
+                                metric_results.append((tool_arguments, {"preview": bounded.get("preview")}))
                             read_older |= {str((tool_arguments.get("source") or {}).get("table"))} & older
                             ordered = query_answer.ranked_rows(question, tool_arguments, bounded)
                             if ordered:
@@ -1552,7 +1712,7 @@ class BoundedAgent:
                         query_check.learn_separates(separates, bounded.get("table"), bounded.get("columns"))
                         query_answer.share_kinds(bounded.get("table"), query_answer.older_table(bounded), labels, separates, partition_keys)
                     if call.name == "schema" and bounded.get("table") and isinstance(bounded.get("columns"), list):
-                        names = dict.fromkeys(str(c["name"]) for c in bounded["columns"] if isinstance(c, dict) and c.get("name"))
+                        names = {str(c["name"]): str(c.get("type") or "") for c in bounded["columns"] if isinstance(c, dict) and c.get("name")}
                         if names:
                             table_columns[str(bounded["table"])] = names
                     if call.name == "query":
@@ -1570,26 +1730,30 @@ class BoundedAgent:
             exc.datasets = tuple(datasets.values())
             exc.warnings = tuple(warnings)
             exc.failed_step = dict(step) or None
-            if (self._explain_failure and profile.mode != "evidence" and tool_count
+            # 「확인하지 못했다」로 끝난 첫 답은 시간이 다한 때만 쓴다 — 다른 실패는 실패로 알린다
+            kept = draft if draft and (draft["kind"] != "no_query" or isinstance(exc, AgentTimeoutError)) else None
+            shown = _with_unsure(kept["answer"], kept["notes"]) if kept else None
+            if shown is None and not (self._explain_failure and profile.mode != "evidence" and tool_count
                     and isinstance(exc, (AgentQueryRejected, AgentLimitError, AgentTimeoutError))):
-                # 오류 원문(코드·열 이름)이 그대로 화면에 나갔다 — 무엇을 못 했는지 말로 답한다. 까닭은 경고·로그에 남긴다
-                answer = _failed_answer(exc, step, session.locale)
-                warnings.append({"code": "DATALENS_QUERY_GAVE_UP", "action": "explained_failure",
-                                 "detail": f"{type(exc).__name__}: {step.get('upstream_code') or exc}", "failed_step": deepcopy(step)})
-                LOG.warning("agent_query_gave_up", extra={
-                    "request_id": current_request_id(), "session_id": session.session_id, "step": tool_count,
-                    "error_code": step.get("upstream_code"), "tool_calls": tool_count})
-                return AgentResult(
-                    answer=answer, datasets=tuple(datasets.values()), warnings=tuple(warnings), tool_calls=tool_count,
-                    recovery_count=exc.recovery_count,
-                    updated_session=self._updated_session(session, message, answer, qf_session_id, tuple(lineage.values()),
-                                                          active_table, active_period, tuple(expanded)),
-                    context=worst_usage.public() if worst_usage else None, profile=sent,
-                    trace={"messages": list(messages), "tools": sent_tools, "base_len": base_len, "usage": worst_usage,
-                           "stop_reason": "failed", **({"query_check": checked} if checked else {})},
-                )
-            raise
-
+                raise
+            # 오류 원문(코드·열 이름)이 그대로 화면에 나갔다 — 무엇을 못 했는지 말로 답한다. 까닭은 경고·로그에 남긴다
+            # 고쳐 쓰다 멈췄으면 첫 답이 있다 — 확인하지 못한 부분을 밝히고 그것을 낸다(ADR-049)
+            answer = shown or _failed_answer(exc, step, session.locale)
+            warnings.append({"code": "DATALENS_FIRST_ANSWER_KEPT" if shown else "DATALENS_QUERY_GAVE_UP",
+                             "action": "answered_with_note" if shown else "explained_failure",
+                             "detail": f"{type(exc).__name__}: {step.get('upstream_code') or exc}", "failed_step": deepcopy(step)})
+            LOG.warning("agent_query_gave_up", extra={
+                "request_id": current_request_id(), "session_id": session.session_id, "step": tool_count,
+                "error_code": step.get("upstream_code"), "tool_calls": tool_count})
+            return AgentResult(
+                answer=answer, datasets=tuple(datasets.values()), warnings=tuple(warnings), tool_calls=tool_count,
+                recovery_count=exc.recovery_count,
+                updated_session=self._updated_session(session, message, answer, qf_session_id, tuple(lineage.values()),
+                                                      active_table, active_period, tuple(expanded)),
+                context=worst_usage.public() if worst_usage else None, profile=sent,
+                trace={"messages": list(messages), "tools": sent_tools, "base_len": base_len, "usage": worst_usage,
+                       "stop_reason": "first_answer" if shown else "failed", **({"query_check": checked} if checked else {})},
+            )
 
     async def _any_table(self, names: tuple[str, ...], qf_session_id: str | None, deadline: float) -> bool:
         """질문이 말한 이름 가운데 조회할 수 있는 표가 있나. 확인하지 못했으면 있다고 본다 — 틀린 「쓸 수 없다」가 더 나쁘다."""
@@ -1712,6 +1876,24 @@ class BoundedAgent:
         if len(expected) <= 400:
             detail = f"{detail} | expected at {BoundedAgent._error_path(primary)}: {expected}"
         return detail[:2048]
+
+    @staticmethod
+    def _count_thinking(record: dict[str, Any], started: float, seen: TokenUsage | dict[str, Any] | None) -> None:
+        for key in ("thinking_ms", "thinking_chars", "load_ms"):
+            value = seen.get(key) if isinstance(seen, dict) else getattr(seen, key, 0)
+            record[key] += value if isinstance(value, int) else 0
+        record["model_ms"] += int((time.monotonic() - started) * 1000)
+
+    def _stop_thinking(self, plain: OutputPolicy, record: dict[str, Any] | None, reason: str, started: float,
+                       seen: TokenUsage | dict[str, Any] | None, warnings: list[Any]) -> OutputPolicy:
+        """깊게 생각하기를 끈다. 이 뒤로 이번 턴에서는 다시 켜지 않으므로 되풀이는 한 번뿐이다."""
+        if record is not None:
+            self._count_thinking(record, started, seen)
+            record.update({"retried": True, "retry_reason": reason})
+        warnings.append({"code": "DATALENS_THINK_OFF_RETRY", "action": "answered_without_thinking",
+                         "detail": f"the answer was {'cut off' if reason == 'length' else 'empty'} while thinking; answered once more without it"})
+        LOG.warning("agent_think_off_retry", extra={"request_id": current_request_id(), "reason": reason})
+        return plain
 
     @staticmethod
     def _worst_usage(current: TokenUsage | None, candidate: TokenUsage | None) -> TokenUsage | None:
@@ -1849,8 +2031,27 @@ class BoundedAgent:
         )
 
     @staticmethod
+    def _repeated(tool_name: str, arguments: Any, rejected: dict[str, int], columns: dict[str, dict[str, None]],
+                  keys: dict[str, list[str]]) -> str:
+        """똑같은 조회가 두 번 거절됐을 때 덧붙일 말 — 말로 된 까닭만으로는 같은 것을 다섯 번 되풀이했다."""
+        if tool_name != "query":
+            return ""
+        key = query_args.signature(arguments)
+        rejected[key] = rejected.get(key, 0) + 1
+        if rejected[key] < 2:
+            return ""
+        try:
+            table = str(arguments["source"]["table"])
+            example = query_args.sample(arguments, columns.get(table), keys.get(table))
+        except Exception:  # noqa: BLE001 — 본보기는 보조다
+            example = None
+        text = f" 똑같은 조회가 {rejected[key]}번 거절됐다. 같은 인자를 다시 보내지 않는다."
+        return text + (f" 이 모양으로 고쳐 부른다: {json.dumps(example, ensure_ascii=False, default=str)}" if example else
+                       " 표 · 열 이름을 schema 로 다시 확인하고 다른 조회로 바꾼다.")
+
+    @staticmethod
     def _queryforge_recovery_message(
-        tool_name: str, failure: QueryForgeFailure
+        tool_name: str, failure: QueryForgeFailure, repeated: str = ""
     ) -> ProviderMessage:
         error = {
             "code": failure.code,
@@ -1868,6 +2069,8 @@ class BoundedAgent:
                 fix = query_args.shape_hint(["/".join(str(item) for item in path)])
                 if fix:
                     error["fix"] = fix
+        if repeated:
+            error["repeated"] = repeated.strip()
         return ProviderMessage(
             "tool",
             json.dumps({"ok": False, "error": error}, ensure_ascii=False, separators=(",", ":")),
